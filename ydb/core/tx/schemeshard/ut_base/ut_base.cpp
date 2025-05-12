@@ -1256,7 +1256,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
               Name: "UserDefinedVectorIndexByValue0CoveringValue1"
               Type: EIndexTypeGlobalVectorKmeansTree
               KeyColumnNames: ["value0"]
-              DataColumnNames: ["value1"]
+              DataColumnNames: ["value1", "value0"]
               VectorIndexKmeansTreeDescription {
                 Settings {
                   settings {
@@ -1381,7 +1381,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
                             NLs::IndexType(NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree),
                             NLs::IndexState(NKikimrSchemeOp::EIndexStateReady),
                             NLs::IndexKeys({"value0"}),
-                            NLs::IndexDataColumns({"value1"})});
+                            NLs::IndexDataColumns({"value1", "value0"})});
 
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/DirA/dst2/UserDefinedIndexByValue0CoveringValue1/indexImplTable"),
                            {NLs::Finished});

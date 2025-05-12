@@ -84,7 +84,7 @@ Y_UNIT_TEST_SUITE (TableIndex) {
         UNIT_ASSERT(IsCompatibleIndex(type, Table, {{"DATA1"}, {}}, explain));
         UNIT_ASSERT_STRINGS_EQUAL(explain, "");
 
-        UNIT_ASSERT(IsCompatibleIndex(type, Table, {{"DATA1"}, {"DATA3"}}, explain));
+        UNIT_ASSERT(IsCompatibleIndex(type, Table, {{"DATA1"}, {"DATA1", "DATA3"}}, explain));
         UNIT_ASSERT_STRINGS_EQUAL(explain, "");
 
         UNIT_ASSERT(IsCompatibleIndex(type, Table, {{"PK1"}, {}}, explain));
@@ -113,7 +113,7 @@ Y_UNIT_TEST_SUITE (TableIndex) {
         UNIT_ASSERT(!IsCompatibleIndex(type, Table, {{"DATA1", "DATA1"}, {}}, explain));
         UNIT_ASSERT_STRINGS_EQUAL(explain, "all index key columns should be unique, for example DATA1");
 
-        UNIT_ASSERT(!IsCompatibleIndex(type, Table, {{"DATA1"}, {"PK2"}}, explain));
+        UNIT_ASSERT(!IsCompatibleIndex(type, Table, {{"DATA1"}, {"DATA1", "PK2"}}, explain));
         UNIT_ASSERT_STRINGS_EQUAL(explain, "the same column can't be used as key and data column for one index, for example PK2");
 
         {

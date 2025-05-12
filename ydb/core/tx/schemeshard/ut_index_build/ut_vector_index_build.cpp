@@ -3441,10 +3441,10 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
         const TVector<TString> indexColumns = prefixed
             ? TVector<TString>{"prefix", "embedding"}
             : TVector<TString>{"embedding"};
-        const TVector<TString> dataColumns = { "covered" };
         const TVector<NYdb::NTable::TGlobalIndexSettings> partitionSettings = prefixed
             ? TVector<NYdb::NTable::TGlobalIndexSettings>{ globalIndexSettings, globalIndexSettings, globalIndexSettings }
             : TVector<NYdb::NTable::TGlobalIndexSettings>{ globalIndexSettings, globalIndexSettings };
+        const TVector<TString> dataColumns = { "covered", "embedding" };
         TestBuildIndex(runtime, buildIndexTx, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/vectors", TBuildIndexConfig{
             "by_embedding", NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree, indexColumns, dataColumns,
             partitionSettings, std::move(kmeansTreeSettings)

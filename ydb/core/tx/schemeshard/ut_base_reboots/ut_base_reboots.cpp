@@ -813,7 +813,7 @@ Y_UNIT_TEST_SUITE(TTablesWithReboots) {
                       Name: "VectorIndexByValue0CoveringValue1"
                       Type: EIndexTypeGlobalVectorKmeansTree
                       KeyColumnNames: ["value0"]
-                      DataColumnNames: ["value1"]
+                      DataColumnNames: ["value1", "value0"]
                       VectorIndexKmeansTreeDescription {
                         Settings {
                           settings {

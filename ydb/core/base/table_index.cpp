@@ -331,6 +331,14 @@ bool IsCompatibleIndex(NKikimrSchemeOp::EIndexType indexType, const TTableColumn
             || indexType == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact
             || indexType == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance
             || indexType == NKikimrSchemeOp::EIndexTypeGlobalJsonCompact);
+        // But data columns are meaningless with vector indexes if they don't contain vector column
+        if (0 && indexType == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree && index.DataColumns.size() > 0) {
+            auto vectorColumn = *(index.KeyColumns.end()-1);
+            if (!Contains(index.DataColumns, vectorColumn)) {
+                explain = TStringBuilder() << "vector index data columns should always contain vector column";
+                return false;
+            }
+        }
     }
     if (const auto* broken = IsContains(index.DataColumns, tmp, true)) {
         explain = TStringBuilder()
