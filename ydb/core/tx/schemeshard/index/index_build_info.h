@@ -500,9 +500,9 @@ public:
                 return P < other.P;
             }
         };
-        using TRows = TVector<TRow>;
 
-        TRows Rows;
+        TVector<TRow> Rows;
+        THashSet<TString> Seen;
         ui64 MaxProbability = std::numeric_limits<ui64>::max();
         enum class EState {
             Collect = 0,
@@ -520,6 +520,15 @@ public:
                 << " }";
         }
 
+        void Reserve(ui64 k) {
+            Rows.reserve(2 * k);
+            Seen.reserve(2 * k);
+        }
+
+        // The idea is to send max 'probability' to shards so they don't send samples
+        // with 'probability' larger than it in the response, and thus return less data.
+        // Then it allows us to do much less updates to the DB: we just add new rows to
+        // the end of the array until their total number becomes 2*K and do not reorder items.
         bool MakeWeakTop(ui64 k) {
             // 2 * k is needed to make it linear, 2 * N at all.
             // x * k approximately is x / (x - 1) * N, but with larger x more memory used
@@ -531,17 +540,7 @@ public:
         }
 
         void MakeStrictTop(ui64 k) {
-            // The idea is send to shards smallest possible max probability
-            // Even if only single element was pushed from last time,
-            // we want to account it and decrease max possible probability.
-            // to potentially decrease counts of serialized and sent by network rows
-            if (Rows.size() < k) {
-                return;
-            }
-            if (Rows.size() == k) {
-                if (Y_UNLIKELY(MaxProbability == std::numeric_limits<ui64>::max())) {
-                    MaxProbability = std::max_element(Rows.begin(), Rows.end())->P;
-                }
+            if (Rows.size() <= k) {
                 return;
             }
             MakeTop(k);
@@ -549,13 +548,18 @@ public:
 
         void Clear() {
             Rows.clear();
+            Seen.clear();
             MaxProbability = std::numeric_limits<ui64>::max();
             State = EState::Collect;
         }
 
         void Add(ui64 probability, TString data) {
-            Rows.emplace_back(probability, std::move(data));
-            MaxProbability = std::max(probability + 1, MaxProbability + 1) - 1;
+            if (!Seen.contains(data)) {
+                Seen.insert(data);
+                Rows.emplace_back(probability, std::move(data));
+                // Same as if != uint64_max
+                MaxProbability = std::max(probability + 1, MaxProbability + 1) - 1;
+            }
         }
 
     private:
@@ -564,8 +568,11 @@ public:
             auto kth = Rows.begin() + k - 1;
             // TODO(mbkkt) use floyd rivest
             std::nth_element(Rows.begin(), kth, Rows.end());
+            for (auto it = kth+1; it != Rows.end(); it++) {
+                Seen.erase(it->Row);
+            }
             Rows.erase(kth + 1, Rows.end());
-            Y_ENSURE(kth->P < MaxProbability);
+            Y_ASSERT(kth->P <= MaxProbability);
             MaxProbability = kth->P;
         }
     };

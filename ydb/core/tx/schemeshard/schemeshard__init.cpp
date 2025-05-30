@@ -5475,7 +5475,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                             rowset.GetValue<Schema::KMeansTreeProgress::Round>(),
                             rowset.GetValue<Schema::KMeansTreeProgress::IsEmpty>()
                         );
-                        buildInfo.Sample.Rows.reserve(buildInfo.KMeans.K * 2);
+                        buildInfo.Sample.Reserve(buildInfo.KMeans.K);
                         if (buildInfo.KMeans.State == TIndexBuildInfo::TKMeans::Recompute) {
                             buildInfo.Clusters->SetRound(buildInfo.KMeans.Round);
                         }

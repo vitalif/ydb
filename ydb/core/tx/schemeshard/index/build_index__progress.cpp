@@ -2656,11 +2656,6 @@ private:
     }
 
     bool SendKMeansSample(TIndexBuildInfo& buildInfo) {
-        if (buildInfo.Sample.MaxProbability == 0) {
-            buildInfo.ToUploadShards.clear();
-            buildInfo.InProgressShards.clear();
-            return true;
-        }
         return SendToShards(buildInfo, [&](TShardIdx shardIdx) { SendSampleKRequest(shardIdx, buildInfo); });
     }
 
@@ -4754,12 +4749,17 @@ struct TSchemeShard::TIndexBuilder::TTxReplySampleK: public TTxShardReply<TEvDat
             Y_ENSURE(probabilities.size() == rows.size());
             auto& sample = buildInfo.Sample.Rows;
             auto from = sample.size();
+            auto maxProb = buildInfo.Sample.MaxProbability;
             for (int i = 0; i != probabilities.size(); ++i) {
-                if (probabilities[i] >= buildInfo.Sample.MaxProbability) {
+                if (probabilities[i] >= maxProb) {
                     break;
                 }
-                sample.emplace_back(probabilities[i], std::move(rows[i]));
+                buildInfo.Sample.Add(probabilities[i], std::move(rows[i]));
             }
+            // The idea is to optimize DB updates:
+            // Last shards return a small number of samples due to filtering on MaxProbability.
+            // So when the total number of samples is less than 2*K we just add new samples
+            // into the end instead of updating all K samples in the DB.
             if (buildInfo.Sample.MakeWeakTop(buildInfo.KMeans.K)) {
                 from = 0;
             }
