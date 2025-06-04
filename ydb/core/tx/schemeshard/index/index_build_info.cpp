@@ -203,7 +203,9 @@ void TIndexBuildInfo::RestoreSpecializedIndexDescription(const NKikimrSchemeOp::
     KMeans.Levels = IsBuildPrefixedVectorIndex() + settings->levels();
     KMeans.IsPrefixed = IsBuildPrefixedVectorIndex();
     KMeans.Adaptive = settings->adaptive_clusters() && IsBuildPrefixedVectorIndex();
-    KMeans.Rounds = NTableIndex::NKMeans::DefaultKMeansRounds;
+    KMeans.Rounds = settings->kmeans_rounds()
+        ? settings->kmeans_rounds()
+        : NTableIndex::NKMeans::DefaultKMeansRounds;
     KMeans.OverlapClusters = settings->overlap_clusters()
         ? settings->overlap_clusters() : NTableIndex::NKMeans::DefaultOverlapClusters;
     KMeans.OverlapRatio = settings->has_overlap_ratio()

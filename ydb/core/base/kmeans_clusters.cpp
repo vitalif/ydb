@@ -23,6 +23,8 @@ namespace {
     constexpr ui64 MaxVectorDimension = 65536;
     constexpr ui64 MinLevels = 1;
     constexpr ui64 MaxLevels = 16;
+    constexpr ui64 MinRounds = 1;
+    constexpr ui64 MaxRounds = 512;
     constexpr ui64 MinClusters = 2;
     constexpr ui64 MaxClusters = 2048;
     constexpr ui64 MaxClustersPowLevels = ui64(1) << 30;
@@ -1332,6 +1334,8 @@ bool FillSetting(Ydb::Table::KMeansTreeSettings& settings, const TString& nameLo
         settings.set_clusters(ParseUInt32(nameLower, value, MinClusters, MaxClusters, error));
     } else if (nameLower =="levels") {
         settings.set_levels(ParseUInt32(nameLower, value, MinLevels, MaxLevels, error));
+    } else if (nameLower == "kmeans_rounds") {
+        settings.set_kmeans_rounds(ParseUInt32(nameLower, value, MinRounds, MaxRounds, error));
     } else if (nameLower == "overlap_clusters") {
         settings.set_overlap_clusters(ParseUInt32(nameLower, value, 1, MaxClusters, error));
     } else if (nameLower == "overlap_ratio") {

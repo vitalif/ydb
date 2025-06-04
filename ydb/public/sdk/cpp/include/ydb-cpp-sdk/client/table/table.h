@@ -452,6 +452,8 @@ public:
     uint32_t Clusters = 0;
     //! Number of levels in the clustering tree.
     uint32_t Levels = 0;
+    //! Sets how many k-means recalc rounds are made.
+    uint32_t KMeansRounds = 0;
     //! Sets how many nearest leaf clusters can contain a vector.
     uint32_t OverlapClusters = 0;
     //! Sets the distance ratio threshold for adding a vector to additional clusters. Zero disables the threshold.

@@ -3162,6 +3162,7 @@ TKMeansTreeSettings TKMeansTreeSettings::FromProto(const Ydb::Table::KMeansTreeS
         .Settings = TVectorIndexSettings::FromProto(proto.settings()),
         .Clusters = proto.clusters(),
         .Levels = proto.levels(),
+        .KMeansRounds = proto.kmeans_rounds(),
         .OverlapClusters = proto.overlap_clusters(),
         .OverlapRatio = proto.overlap_ratio(),
         .AutoUpdate = proto.has_autoupdate() ? std::make_optional(proto.autoupdate()) : std::nullopt,
@@ -3172,6 +3173,7 @@ void TKMeansTreeSettings::SerializeTo(Ydb::Table::KMeansTreeSettings& settings) 
     Settings.SerializeTo(*settings.mutable_settings());
     settings.set_clusters(Clusters);
     settings.set_levels(Levels);
+    settings.set_kmeans_rounds(KMeansRounds);
     settings.set_overlap_clusters(OverlapClusters);
     settings.set_overlap_ratio(OverlapRatio);
     if (AutoUpdate.has_value()) {

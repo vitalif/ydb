@@ -784,6 +784,11 @@ void TCreateTableFormatter::Format(const TableIndex& index) {
             del = ", ";
         }
 
+        if (kMeansTreeSettings->kmeans_rounds() != 0) {
+            Stream << del << "kmeans_rounds=" << kMeansTreeSettings->kmeans_rounds();
+            del = ", ";
+        }
+
         if (kMeansTreeSettings->clusters() != 0) {
             Stream << del << "clusters=" << kMeansTreeSettings->clusters();
             del = ", ";

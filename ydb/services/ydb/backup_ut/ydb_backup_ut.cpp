@@ -381,6 +381,7 @@ auto CreateHasIndexChecker(const TString& indexName, EIndexType indexType, bool 
                     expected.mutable_settings()->set_vector_dimension(768);
                     expected.set_levels(2);
                     expected.set_clusters(80);
+                    expected.set_kmeans_rounds(3);
                     expected.set_overlap_clusters(3);
                     expected.set_overlap_ratio(1.2);
                     if (!google::protobuf::util::MessageDifferencer::Equals(settings, expected)) {
@@ -907,7 +908,7 @@ void TestRestoreTableWithIndex(
                     PRIMARY KEY (Key),
                     INDEX {index} GLOBAL USING vector_kmeans_tree
                         ON (Group, Value)
-                        WITH (similarity=inner_product, vector_type=float, vector_dimension=768, levels=2, clusters=80, overlap_clusters=3, overlap_ratio="1.2")
+                        WITH (similarity=inner_product, vector_type=float, vector_dimension=768, levels=2, clusters=80, kmeans_rounds=3, overlap_clusters=3, overlap_ratio="1.2")
                     ))", "table"_a = table, "index"_a = index);
             } else {
                 query = fmt::format(R"(CREATE TABLE `{table}` (
@@ -917,7 +918,7 @@ void TestRestoreTableWithIndex(
                     PRIMARY KEY (Key),
                     INDEX {index} GLOBAL USING vector_kmeans_tree
                         ON (Value)
-                        WITH (similarity=inner_product, vector_type=float, vector_dimension=768, levels=2, clusters=80, overlap_clusters=3, overlap_ratio="1.2")
+                        WITH (similarity=inner_product, vector_type=float, vector_dimension=768, levels=2, clusters=80, kmeans_rounds=3, overlap_clusters=3, overlap_ratio="1.2")
                     ))", "table"_a = table, "index"_a = index);
             }
             break;

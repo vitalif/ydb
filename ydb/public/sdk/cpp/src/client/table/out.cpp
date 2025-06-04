@@ -97,6 +97,7 @@ Y_DECLARE_OUT_SPEC(, NYdb::NTable::TKMeansTreeSettings, stream, value) {
         "{ settings: " << value.Settings << 
         ", clusters: " << value.Clusters << 
         ", levels: " << value.Levels << 
+        ", kmeans_rounds: " << value.KMeansRounds << 
         ", overlap_clusters: " << value.OverlapClusters << 
         ", overlap_ratio: " << value.OverlapRatio << 
         ", autoupdate: " << value.AutoUpdate.value_or(true) <<

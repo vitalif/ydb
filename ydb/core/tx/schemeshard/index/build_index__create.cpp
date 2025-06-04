@@ -586,10 +586,12 @@ private:
             buildInfo.KMeans.Levels = buildInfo.IsBuildPrefixedVectorIndex() + kmSettings.levels();
             buildInfo.KMeans.IsPrefixed = buildInfo.IsBuildPrefixedVectorIndex();
             buildInfo.KMeans.Adaptive = kmSettings.adaptive_clusters() && buildInfo.IsBuildPrefixedVectorIndex();
-            buildInfo.KMeans.Rounds = NTableIndex::NKMeans::DefaultKMeansRounds;
             buildInfo.KMeans.OverlapClusters = kmSettings.overlap_clusters()
                 ? kmSettings.overlap_clusters()
                 : NTableIndex::NKMeans::DefaultOverlapClusters;
+            buildInfo.KMeans.Rounds = kmSettings.kmeans_rounds()
+                ? kmSettings.kmeans_rounds()
+                : NTableIndex::NKMeans::DefaultKMeansRounds;
             buildInfo.KMeans.OverlapRatio = kmSettings.has_overlap_ratio()
                 ? kmSettings.overlap_ratio()
                 : NTableIndex::NKMeans::DefaultOverlapRatio;
