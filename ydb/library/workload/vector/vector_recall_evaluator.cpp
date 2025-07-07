@@ -30,17 +30,31 @@ void TVectorRecallEvaluator::SelectReferenceResults(const TVectorSampler& sample
     auto [functionName, isAscending] = GetMetricInfo(Params.Metric);
 
     // We'll select multiple reference results with one full scan using a window function
-    auto refQueryBuilder = TStringBuilder() << "--!syntax_v1\n"
-        << "DECLARE $Samples as List<Struct<id: uint64, embedding: string";
-    if (Params.PrefixColumn) {
-        refQueryBuilder << ", prefix: " << Params.PrefixType;
+    auto refQueryBuilder = TStringBuilder() << "--!syntax_v1\n";
+    if (!Params.QueryTableName) {
+        refQueryBuilder << "DECLARE $Samples as List<Struct<id: uint64, embedding: string";
+        if (Params.PrefixColumn) {
+            refQueryBuilder << ", prefix: " << Params.PrefixType;
+        }
+        refQueryBuilder << ">>;\n";
     }
-    refQueryBuilder << ">>;\n"
+    refQueryBuilder
         << "SELECT s.id AS id"
         << ", " << (isAscending ? "BOTTOM_BY" : "TOP_BY") << "(" << MakeKeyExpression(Params, "m.") <<
             ", Knn::" << functionName << "(m." << Params.EmbeddingColumn << ", s.embedding), " << Params.Limit << ") result_ids"
         << " FROM `" << Params.TableOpts.Name << "` m"
-        << (Params.PrefixColumn ? " INNER JOIN " : " CROSS JOIN ") << "AS_TABLE($Samples) AS s";
+        << (Params.PrefixColumn ? " INNER JOIN " : " CROSS JOIN ");
+    if (Params.QueryTableName) {
+        refQueryBuilder
+            << "(SELECT (ROW_NUMBER() OVER w)-1 AS id, " << Params.EmbeddingColumn << " AS embedding"
+            << (Params.PrefixColumn ? ", " + *Params.PrefixColumn + " AS prefix" : "")
+            << " FROM " << Params.QueryTableName
+            << " WINDOW w AS (ORDER BY " << JoinSeq(", ", Params.QueryTableKeyColumns) << ")"
+            << " ORDER BY " << JoinSeq(", ", Params.QueryTableKeyColumns)
+            << " LIMIT $Limit OFFSET $Offset) AS s";
+    } else {
+        refQueryBuilder << "AS_TABLE($Samples) AS s";
+    }
     if (Params.PrefixColumn) {
         refQueryBuilder << " ON s.prefix = m." << *Params.PrefixColumn;
     }
@@ -53,19 +67,23 @@ void TVectorRecallEvaluator::SelectReferenceResults(const TVectorSampler& sample
     for (ui64 batchStart = 0; batchStart < sampler.GetTargetCount(); batchStart += batchSize) {
         const size_t batchEnd = (batchStart + batchSize < sampler.GetTargetCount() ? batchStart + batchSize : sampler.GetTargetCount());
         NYdb::TParamsBuilder paramsBuilder;
-
-        auto & builder = paramsBuilder.AddParam("$Samples").BeginList();
-        for (size_t i = batchStart; i < batchEnd; i++) {
-            builder.AddListItem()
-                .BeginStruct()
-                .AddMember("id").Uint64(i)
-                .AddMember("embedding").String(sampler.GetTargetEmbedding(i));
-            if (Params.PrefixColumn) {
-                builder.AddMember("prefix", sampler.GetPrefixValue(i));
+        if (!Params.QueryTableName) {
+            auto & builder = paramsBuilder.AddParam("$Samples").BeginList();
+            for (size_t i = batchStart; i < batchEnd; i++) {
+                builder.AddListItem()
+                    .BeginStruct()
+                    .AddMember("id").Uint64(i)
+                    .AddMember("embedding").String(sampler.GetTargetEmbedding(i));
+                if (Params.PrefixColumn) {
+                    builder.AddMember("prefix", sampler.GetPrefixValue(i));
+                }
+                builder.EndStruct();
             }
-            builder.EndStruct();
+            builder.EndList().Build();
+        } else {
+            paramsBuilder.AddParam("$Limit").Uint64(batchSize).Build();
+            paramsBuilder.AddParam("$Offset").Uint64(batchStart).Build();
         }
-        builder.EndList().Build();
 
         std::optional<NYdb::TResultSet> resultSet;
         NYdb::NStatusHelpers::ThrowOnError(Params.QueryClient->RetryQuerySync([&](NYdb::NQuery::TSession session) {
