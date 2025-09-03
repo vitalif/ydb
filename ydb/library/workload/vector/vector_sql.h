@@ -15,7 +15,7 @@ std::string MakeKeyExpression(const TVectorWorkloadParams& params, const std::st
 
 
 // Utility function to create select query
-std::string MakeSelect(const TVectorWorkloadParams& params, const TString& indexName);
+std::string MakeSelect(const TVectorWorkloadParams& params, const TString& indexName, size_t top = 0);
 
 
 // Utility function to create parameters for select query

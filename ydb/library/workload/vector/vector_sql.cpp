@@ -55,7 +55,7 @@ std::string MakeKeyExpression(const TVectorWorkloadParams& params, const std::st
 
 
 // Utility function to create select query
-std::string MakeSelect(const TVectorWorkloadParams& params, const TString& indexName) {
+std::string MakeSelect(const TVectorWorkloadParams& params, const TString& indexName, size_t top) {
     auto [functionName, isAscending] = GetMetricInfo(params.Metric);
 
     TStringBuilder ret;
@@ -63,7 +63,7 @@ std::string MakeSelect(const TVectorWorkloadParams& params, const TString& index
     ret << "DECLARE $Embedding as String;" << "\n";
     if (params.PrefixColumn)
         ret << "DECLARE $PrefixValue as " << params.PrefixType << ";" << "\n";
-    ret << "pragma ydb.KMeansTreeSearchTopSize=\"" << params.KmeansTreeSearchClusters << "\";" << "\n";
+    ret << "pragma ydb.KMeansTreeSearchTopSize=\"" << (top ? top : params.KmeansTreeSearchClusters) << "\";" << "\n";
     ret << "SELECT " << MakeKeyExpression(params, "") << " AS id FROM `" << params.TableOpts.Name << "`\n";
     if (!indexName.empty())
         ret << "VIEW " << indexName << "\n";

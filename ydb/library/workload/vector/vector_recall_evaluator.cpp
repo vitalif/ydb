@@ -112,12 +112,36 @@ void TVectorRecallEvaluator::SelectReferenceResults(const TVectorSampler& sample
 }
 
 void TVectorRecallEvaluator::MeasureRecall(const TVectorSampler& sampler) {
-    SelectReferenceResults(sampler);
+    TVector<TString> indexes;
+    if (Params.RecallIndexes != "") {
+        Split(Params.RecallIndexes, ",", indexes);
+    } else {
+        indexes.push_back(Params.IndexName);
+    }
+    TVector<size_t> tops;
+    if (Params.RecallTops != "") {
+        TVector<TString> strtops;
+        Split(Params.RecallTops, ",", strtops);
+        for (const auto& str: strtops) {
+            tops.push_back(IntFromString<size_t, 10, TString>(str));
+        }
+    } else {
+        tops.push_back(Params.KmeansTreeSearchClusters);
+    }
+    for (const auto& top: tops) {
+        for (const auto& index: indexes) {
+            Cout << "Recall measurement for index: " << index << " and pragma-top: " << top << " ..." << Endl;
+            MeasureRecallForIndex(sampler, index, top);
+        }
+    }
+}
 
-    Cout << "Recall measurement..." << Endl;
+void TVectorRecallEvaluator::MeasureRecallForIndex(const TVectorSampler& sampler, TString index, size_t top) {
+    TotalRecall = 0;
+    ProcessedTargets = 0;
 
     // Create the query for index search
-    std::string queryIndex = MakeSelect(Params, Params.IndexName);
+    std::string queryIndex = MakeSelect(Params, index, top);
 
     // Process targets in batches
     const auto startTime = Clock::now();

@@ -15,6 +15,8 @@ class TVectorRecallEvaluator {
 public:
     TVectorRecallEvaluator(const TVectorWorkloadParams& params);
 
+    void SelectReferenceResults(const TVectorSampler& sampler);
+
     // Core functionality for recall measurement using sampled vectors
     void MeasureRecall(const TVectorSampler& sampler);
 
@@ -25,7 +27,7 @@ public:
     size_t GetProcessedTargets() const;
 
 private:
-    void SelectReferenceResults(const TVectorSampler& sampler);
+    void MeasureRecallForIndex(const TVectorSampler& sampler, TString index, size_t top);
 
     // Process index query results (internal method)
     void ProcessIndexQueryResult(const NYdb::NQuery::TExecuteQueryResult& result, size_t targetIndex, const std::vector<std::string>& references, bool verbose);

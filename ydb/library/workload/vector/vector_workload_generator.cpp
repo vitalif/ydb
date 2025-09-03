@@ -38,6 +38,7 @@ void TVectorWorkloadGenerator::Init() {
 
     if (Params.Recall) {
         TVectorRecallEvaluator vectorRecallEvaluator(Params);
+        vectorRecallEvaluator.SelectReferenceResults(*VectorSampler);
         vectorRecallEvaluator.MeasureRecall(*VectorSampler);
     }
 }

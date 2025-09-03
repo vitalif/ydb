@@ -79,6 +79,10 @@ void TVectorWorkloadParams::ConfigureCommonOpts(NLastGetopt::TOpts& opts) {
         .DefaultValue(TableOpts.Name).StoreResult(&TableOpts.Name);
     opts.AddLongOption( "index", "Index name")
         .DefaultValue(IndexName).StoreResult(&IndexName);
+    opts.AddLongOption( "indexes", "Index names for recall measurement.")
+        .DefaultValue("").StoreResult(&RecallIndexes);
+    opts.AddLongOption( "recall-top", "Variants of pragma top for recall measurement.")
+        .DefaultValue("").StoreResult(&RecallTops);
 }
 
 void TVectorWorkloadParams::ConfigureIndexOpts(NLastGetopt::TOpts& opts) {

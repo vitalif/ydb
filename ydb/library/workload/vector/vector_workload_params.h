@@ -49,6 +49,8 @@ public:
     int RunWorkloadType = -1;
 
     TString QueryTableName;
+    TString RecallIndexes;
+    TString RecallTops;
     std::vector<std::string> KeyColumns;
     std::string EmbeddingColumn;
     std::vector<std::string> QueryTableKeyColumns;
