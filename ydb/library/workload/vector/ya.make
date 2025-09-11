@@ -17,6 +17,9 @@ PEERDIR(
     library/cpp/colorizer
     ydb/library/formats/arrow/csv/converter
     ydb/library/vector_distance
+    library/cpp/l1_distance
+    library/cpp/l2_distance
+    library/cpp/dot_product
     ydb/library/workload/abstract
     ydb/library/workload/benchmark_base
     ydb/public/api/protos

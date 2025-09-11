@@ -40,6 +40,10 @@ void TVectorWorkloadParams::ConfigureOpts(NLastGetopt::TOpts& opts, const EComma
             .StoreTrue(&NonIndexedSearch);
         opts.AddLongOption("stale-ro", "Read with StaleRO mode")
             .StoreTrue(&StaleRO);
+        opts.AddLongOption( "levels-cache", "Cache levels table in memory for faster search.")
+            .StoreTrue(&LevelsCache);
+        opts.AddLongOption("overlapping-clusters", "Enable overlapping clusters heuristic (adds vectors to ~1.5 clusters on average)")
+            .StoreTrue(&OverlappingClusters);
     };
 
     switch (commandType) {
