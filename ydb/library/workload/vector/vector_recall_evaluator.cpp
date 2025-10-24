@@ -23,7 +23,7 @@ TVectorRecallEvaluator::TVectorRecallEvaluator(const TVectorWorkloadParams& para
 {
 }
 
-void TVectorRecallEvaluator::SelectReferenceResults(const TVectorSampler& sampler) {
+void TVectorRecallEvaluator::SelectReferenceResultsBatch(const TVectorSampler& sampler) {
     Cout << "Selecting reference results..." << Endl;
     const auto startTime = Clock::now();
 
@@ -107,6 +107,66 @@ void TVectorRecallEvaluator::SelectReferenceResults(const TVectorSampler& sample
             References[id] = refList;
         }
     }
+    Cout << "Reference results for " << sampler.GetTargetCount()
+        << " targets selected in " << (int)((Clock::now() - startTime) / std::chrono::seconds(1)) << " seconds.\n";
+}
+
+void TVectorRecallEvaluator::SelectReferenceResults(const TVectorSampler& sampler) {
+    Cout << "Selecting reference results..." << Endl;
+
+    // Prepare the query for scan
+    std::string queryScan = MakeSelect(Params, "", 0);
+
+    const auto startTime = Clock::now();
+
+    std::vector<std::pair<size_t, NYdb::NQuery::TAsyncExecuteQueryResult>> asyncScanQueries;
+
+    for (size_t batchStart = 0; batchStart < sampler.GetTargetCount(); batchStart += Params.RecallThreads) {
+        size_t batchEnd = std::min(batchStart + Params.RecallThreads, sampler.GetTargetCount());
+
+        asyncScanQueries.reserve(batchEnd - batchStart);
+
+        for (size_t i = batchStart; i < batchEnd; i++) {
+            const auto& targetEmbedding = sampler.GetTargetEmbedding(i);
+
+            std::optional<NYdb::TValue> prefixValue;
+            if (Params.PrefixColumn) {
+                prefixValue = sampler.GetPrefixValue(i);
+            }
+
+            NYdb::TParams params = MakeSelectParams(targetEmbedding, prefixValue, Params.Limit);
+
+            // Execute scan query for ground truth
+            auto asyncScanResult = Params.QueryClient->RetryQuery([queryScan, params](NYdb::NQuery::TSession session) {
+                return session.ExecuteQuery(queryScan, NYdb::NQuery::TTxControl::NoTx(), params);
+            });
+
+            asyncScanQueries.emplace_back(i, std::move(asyncScanResult));
+        }
+
+        // Wait for all scan queries in this batch to complete and build ground truth
+        for (auto& [targetIndex, asyncResult] : asyncScanQueries) {
+            auto result = asyncResult.GetValueSync();
+            Y_ABORT_UNLESS(result.IsSuccess(), "Scan query failed for target %zu: %s",
+                targetIndex, result.GetIssues().ToString().c_str());
+
+            auto resultSet = result.GetResultSet(0);
+            NYdb::TResultSetParser parser(resultSet);
+
+            // Extract all IDs from the result set
+            std::vector<std::string> refs;
+            while (parser.TryNextRow()) {
+                refs.push_back(parser.ColumnParser("id").GetString());
+            }
+            if (refs.empty()) {
+                Cerr << "Warning: target " << targetIndex << " has empty reference set" << Endl;
+            }
+            References[targetIndex] = std::move(refs);
+        }
+
+        asyncScanQueries.clear();
+    }
+
     Cout << "Reference results for " << sampler.GetTargetCount()
         << " targets selected in " << (int)((Clock::now() - startTime) / std::chrono::seconds(1)) << " seconds.\n";
 }

@@ -16,6 +16,7 @@ public:
     TVectorRecallEvaluator(const TVectorWorkloadParams& params);
 
     void SelectReferenceResults(const TVectorSampler& sampler);
+    void SelectReferenceResultsBatch(const TVectorSampler& sampler);
 
     // Core functionality for recall measurement using sampled vectors
     void MeasureRecall(const TVectorSampler& sampler);
