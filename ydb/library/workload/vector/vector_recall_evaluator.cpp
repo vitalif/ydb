@@ -213,8 +213,11 @@ void TVectorRecallEvaluator::ProcessIndexQueryResult(const NYdb::NQuery::TExecut
 
     // Extract IDs from index search results
     std::vector<std::string> indexResults;
+    std::set<std::string> indexResultSet;
     while (parser.TryNextRow()) {
-        indexResults.push_back(parser.ColumnParser("id").GetString());
+        auto str = parser.ColumnParser("id").GetString();
+        indexResults.push_back(str);
+        indexResultSet.insert(str);
     }
 
     // Create reference set for efficient lookup
@@ -225,6 +228,13 @@ void TVectorRecallEvaluator::ProcessIndexQueryResult(const NYdb::NQuery::TExecut
     } else if (indexResults.empty()) {
         Cerr << "Warning: Empty index results for target " << targetIndex << "\n";
     } else {
+        if (indexResults.size() < Params.Limit) {
+            Cerr << "Warning: Only " << indexResults.size() << " result(s) returned for target " << targetIndex << "\n";
+        }
+        if (indexResultSet.size() < indexResults.size()) {
+            Cerr << "Warning: " << (indexResults.size() - indexResultSet.size()) << " duplicate(s) returned for target " << targetIndex << "\n";
+        }
+
         // Check if the first reference is the target ID itself
         const std::string & targetId = references[0];
 
