@@ -75,7 +75,7 @@ std::string MakeSelect(const TVectorWorkloadParams& params, const TString& index
     ret << "pragma ydb.KMeansTreeSearchTopSize=\"" << (top ? top : params.KmeansTreeSearchClusters) << "\";" << "\n";
     ret << "SELECT " << MakeKeyExpression(params, "") << " AS id FROM `" << params.TableOpts.Name << "`\n";
     if (!indexName.empty())
-        ret << "VIEW " << indexName << "\n";
+        ret << "VIEW `" << indexName << "`\n";
     if (params.PrefixColumn)
         ret << "WHERE " << params.PrefixColumn << " = $PrefixValue" << "\n";
     ret << "ORDER BY Knn::" << functionName << "(" << params.EmbeddingColumn << ", $Embedding) " << (isAscending ? "ASC" : "DESC") << "\n";
