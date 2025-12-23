@@ -19,7 +19,7 @@ TVectorSampler::TVectorSampler(const TVectorWorkloadParams& params)
 
 ui64 TVectorSampler::SelectOneId(bool min) {
     std::string query = std::format(R"_(--!syntax_v1
-        SELECT Unwrap(CAST({1} AS uint64)) AS id FROM `{0}` ORDER BY {1} {2} LIMIT 1;
+        SELECT Unwrap(CAST({1} AS uint64)) FROM `{0}` ORDER BY {1} {2} LIMIT 1;
     )_", Params.TableOpts.Name.c_str(), Params.KeyColumns[0].c_str(), min ? "" : "DESC");
 
     // Execute the query
@@ -39,7 +39,7 @@ ui64 TVectorSampler::SelectOneId(bool min) {
     // Parse the range result
     NYdb::TResultSetParser rangeParser(*rangeResultSet);
     Y_ABORT_UNLESS(rangeParser.TryNextRow());
-    return rangeParser.ColumnParser("id").GetUint64();
+    return rangeParser.ColumnParser("column0").GetUint64();
 }
 
 void TVectorSampler::SelectPredefinedVectors() {
