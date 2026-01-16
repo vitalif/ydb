@@ -5403,7 +5403,6 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
 
             auto fillBuildInfoByIdSafe = [&](TIndexBuildId id, const TString& stepName, const auto& fill) {
                 const auto* buildInfoPtr = Self->IndexBuilds.FindPtr(id);
-                Y_ASSERT(buildInfoPtr);
                 if (!buildInfoPtr) {
                     YDB_LOG_ERROR_CTX(ctx, "Init " + stepName + ": BuildInfo not found",
                         {"id", id},
