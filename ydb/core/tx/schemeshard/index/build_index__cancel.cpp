@@ -61,10 +61,15 @@ public:
             );
         }
 
-        if (indexBuildInfo.State > TIndexBuildInfo::EState::Filling) {
+        if (indexBuildInfo.State == TIndexBuildInfo::EState::Applying ||
+            indexBuildInfo.State == TIndexBuildInfo::EState::Done ||
+            indexBuildInfo.State >= TIndexBuildInfo::EState::Cancellation_Applying &&
+            indexBuildInfo.State <= TIndexBuildInfo::EState::Cancelled ||
+            indexBuildInfo.State >= TIndexBuildInfo::EState::Rejection_Applying &&
+            indexBuildInfo.State <= TIndexBuildInfo::EState::Rejected) {
             return Reply(
                 Ydb::StatusIds::PRECONDITION_FAILED,
-                TStringBuilder() << "Index build process with id <" << BuildId << "> are almost done, cancellation has no sense"
+                TStringBuilder() << "Index build process with id <" << BuildId << "> is almost completed, cancellation has no sense"
             );
         }
 
