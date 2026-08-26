@@ -347,14 +347,6 @@ bool CommonCheck(const TTableDesc& tableDesc, const NKikimrSchemeOp::TIndexCreat
                 return false;
             }
 
-            if (indexType == NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance) {
-                // Old prefixed fulltext_relevance index requires updating stats in kqp/effects,
-                // but it's not implemented and won't be because the index type is EOL.
-                status = NKikimrScheme::EStatus::StatusInvalidParameter;
-                error = "Only compact prefixed fulltext indexes with relevance are supported";
-                return false;
-            }
-
             const THashSet<TString> pkColumns{baseTableColumns.Keys.begin(), baseTableColumns.Keys.end()};
             size_t pkIncluded = 0;
             for (size_t i = 0; i < indexKeys.KeyColumns.size()-1; ++i) {

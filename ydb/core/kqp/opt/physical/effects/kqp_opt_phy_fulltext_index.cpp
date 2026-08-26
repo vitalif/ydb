@@ -15,6 +15,10 @@ bool FulltextUsesRowIdAsDocId(const TIndexDescription* indexDesc) {
     return ft && ft->GetUseRowIdAsDocId();
 }
 
+size_t FulltextPrefixColumnsCount(const TIndexDescription* indexDesc) {
+    return indexDesc->KeyColumns.empty() ? 0 : indexDesc->KeyColumns.size() - 1;
+}
+
 void AddFulltextDocIdColumns(const TIndexDescription* indexDesc,
     TVector<TStringBuf>& indexTableColumns, THashSet<TStringBuf>& indexTableColumnsSet)
 {
@@ -269,6 +273,21 @@ TExprBase BuildFulltextDocsRows(const TKikimrTableDescription& table, const TInd
             .Done();
         docRowTuples.emplace_back(tuple);
     };
+
+    // Project the leading prefix columns into the document rows so the stats upsert can group by
+    // them. They are deliberately not added to docsColumns: the docs table is keyed by the doc-id
+    // only, so these extra struct members are ignored when the row is inserted into the docs table.
+    ForEachFulltextPrefixColumn(indexDesc, [&](TStringBuf column) {
+        auto columnAtom = ctx.NewAtom(pos, column);
+        YQL_ENSURE(inputColumns.contains(column));
+        docRowTuples.emplace_back(Build<TCoNameValueTuple>(ctx, pos)
+            .Name(columnAtom)
+            .Value<TCoMember>()
+                .Struct(inputRowArg)
+                .Name(columnAtom)
+                .Build()
+            .Done());
+    });
 
     // During delete, we only care about total document length and that's all
     if (!forDelete) {
@@ -562,71 +581,336 @@ TExprBase BuildFulltextDictUpsert(const TKikimrTableDescription& dictTable, cons
 
 // And for total statistics, too
 TExprBase BuildFulltextStatsUpsert(const TKikimrTableDescription& statsTable,
+    const TIndexDescription* indexDesc,
     const TMaybeNode<TExprBase>& addedDocs, const TMaybeNode<TExprBase>& removedDocs,
     TPositionHandle pos, NYql::TExprContext& ctx)
 {
-    // Original values from stats
-    const auto statsColumns = BuildColumnsList(TVector<TStringBuf>{
-        NTableIndex::NFulltext::IdColumn,
-        NTableIndex::NFulltext::SumDocLengthColumn,
-        NTableIndex::NFulltext::DocCountColumn
-    }, pos, ctx);
     const auto statsTableNode = BuildTableMeta(statsTable, pos, ctx);
 
     TVector<TExprBase> inputs = {};
     TVector<TCoArgument> args = {};
-    TExprBase zero = Build<TCoUint64>(ctx, pos)
-        .Literal().Build("0")
-        .Done();
-    TExprBase totalDocLength = zero;
-    TExprBase docCount = zero;
+
+    if (FulltextPrefixColumnsCount(indexDesc) == 0) {
+        // Non-prefixed index: a single row keyed by __ydb_id == 0.
+        const auto statsColumns = BuildColumnsList(TVector<TStringBuf>{
+            NTableIndex::NFulltext::IdColumn,
+            NTableIndex::NFulltext::SumDocLengthColumn,
+            NTableIndex::NFulltext::DocCountColumn
+        }, pos, ctx);
+
+        TExprBase zero = Build<TCoUint64>(ctx, pos)
+            .Literal().Build("0")
+            .Done();
+        TExprBase totalDocLength = zero;
+        TExprBase docCount = zero;
+        if (addedDocs) {
+            const auto addedDocsArg = Build<TCoArgument>(ctx, pos).Name("added").Done();
+            inputs.push_back(addedDocs.Cast());
+            args.push_back(addedDocsArg);
+            totalDocLength = Build<TCoFold>(ctx, pos)
+                .Input(addedDocsArg)
+                .State(totalDocLength)
+                .UpdateHandler()
+                    .Args({"doc", "state"})
+                    .Body<TCoAdd>()
+                        .Left("state")
+                        .Right<TCoMember>()
+                            .Struct("doc")
+                            .Name().Build(NTableIndex::NFulltext::DocLengthColumn)
+                            .Build()
+                        .Build()
+                    .Build()
+                .Done();
+            docCount = Build<TCoLength>(ctx, pos)
+                .List(addedDocsArg)
+                .Done();
+        }
+        if (removedDocs) {
+            const auto removedDocsArg = Build<TCoArgument>(ctx, pos).Name("added").Done();
+            inputs.push_back(removedDocs.Cast());
+            args.push_back(removedDocsArg);
+            totalDocLength = Build<TCoFold>(ctx, pos)
+                .Input(removedDocsArg)
+                .State(totalDocLength)
+                .UpdateHandler()
+                    .Args({"doc", "state"})
+                    .Body<TCoSub>()
+                        .Left("state")
+                        .Right<TCoMember>()
+                            .Struct("doc")
+                            .Name().Build(NTableIndex::NFulltext::DocLengthColumn)
+                            .Build()
+                        .Build()
+                    .Build()
+                .Done();
+            docCount = Build<TCoSub>(ctx, pos)
+                .Left(docCount)
+                .Right<TCoLength>()
+                    .List(removedDocsArg)
+                    .Build()
+                .Done();
+        }
+
+        auto mergeStage = Build<TDqStage>(ctx, pos)
+            .Inputs()
+                .Add(inputs)
+                .Build()
+            .Program()
+                .Args(args)
+                .Body<TCoIterator>()
+                    .List<TCoAsList>()
+                        .Add<TCoAsStruct>()
+                            .Add<TCoNameValueTuple>()
+                                .Name().Build(NTableIndex::NFulltext::IdColumn)
+                                .Value(zero)
+                                .Build()
+                            .Add<TCoNameValueTuple>()
+                                .Name().Build(NTableIndex::NFulltext::SumDocLengthColumn)
+                                .Value(totalDocLength)
+                                .Build()
+                            .Add<TCoNameValueTuple>()
+                                .Name().Build(NTableIndex::NFulltext::DocCountColumn)
+                                .Value(docCount)
+                                .Build()
+                            .Build()
+                        .Build()
+                    .Build()
+                .Build()
+            .Settings().Build()
+            .Done();
+
+        auto mergeUnion = Build<TDqCnUnionAll>(ctx, pos)
+            .Output()
+                .Stage(mergeStage)
+                .Index().Build("0")
+                .Build()
+            .Done();
+
+        return Build<TKqlUpsertRows>(ctx, pos)
+            .Table(statsTableNode)
+            .Input(mergeUnion)
+            .Columns(statsColumns)
+            .ReturningColumns<TCoAtomList>().Build()
+            .IsBatch(ctx.NewAtom(pos, "false"))
+            .DefaultColumns<TCoAtomList>().Build()
+            .Settings<TCoNameValueTupleList>()
+                .Add()
+                    .Name().Build("Mode")
+                    .Value<TCoAtom>().Build("upsert_increment")
+                    .Build()
+                .Build()
+            .Done();
+    }
+
+    // Prefixed index: group the added/removed document lengths by the prefix columns, producing one
+    // upsert_increment row per prefix with the delta __ydb_doc_count / __ydb_sum_doc_length.
+    TVector<TStringBuf> prefixColumns;
+    ForEachFulltextPrefixColumn(indexDesc, [&](TStringBuf column) {
+        prefixColumns.emplace_back(column);
+    });
+
+    const TString docCountDeltaColumn = "__ydb_doc_count_delta";
+    const TString sumLenDeltaColumn = "__ydb_sum_doc_length_delta";
+
+    TVector<TExprBase> deltaStreams;
+
+    auto buildDeltaMap = [&](const TExprBase& docStream, bool added) {
+        auto docArg = TCoArgument(ctx.NewArgument(pos, added ? "added_doc" : "removed_doc"));
+
+        TVector<TExprBase> deltaTuples;
+        for (const auto& column : prefixColumns) {
+            auto columnAtom = ctx.NewAtom(pos, column);
+            deltaTuples.emplace_back(Build<TCoNameValueTuple>(ctx, pos)
+                .Name(columnAtom)
+                .Value<TCoMember>()
+                    .Struct(docArg)
+                    .Name(columnAtom)
+                    .Build()
+                .Done());
+        }
+
+        TExprBase docCountDelta = added
+            ? Build<TCoUint64>(ctx, pos)
+                .Literal().Build("1")
+                .Done()
+            : Build<TCoUint64>(ctx, pos)
+                .Literal().Build(std::to_string(UINT64_MAX)) // -1 as Uint64
+                .Done();
+        deltaTuples.emplace_back(Build<TCoNameValueTuple>(ctx, pos)
+            .Name().Build(docCountDeltaColumn)
+            .Value(docCountDelta)
+            .Done());
+
+        auto docLength = Build<TCoMember>(ctx, pos)
+            .Struct(docArg)
+            .Name().Build(NTableIndex::NFulltext::DocLengthColumn)
+            .Done();
+        TExprBase sumLenDelta = added
+            ? TExprBase(docLength)
+            : Build<TCoSub>(ctx, pos)
+                .Left<TCoUint64>()
+                    .Literal().Build("0")
+                    .Build()
+                .Right(docLength)
+                .Done();
+        deltaTuples.emplace_back(Build<TCoNameValueTuple>(ctx, pos)
+            .Name().Build(sumLenDeltaColumn)
+            .Value(sumLenDelta)
+            .Done());
+
+        return Build<TCoMap>(ctx, pos)
+            .Input(docStream)
+            .Lambda()
+                .Args({docArg})
+                .Body<TCoAsStruct>()
+                    .Add(deltaTuples)
+                    .Build()
+                .Build()
+            .Done();
+    };
+
     if (addedDocs) {
-        const auto addedDocsArg = Build<TCoArgument>(ctx, pos).Name("added").Done();
+        const auto addedDocsArg = Build<TCoArgument>(ctx, pos).Name("added_docs").Done();
         inputs.push_back(addedDocs.Cast());
         args.push_back(addedDocsArg);
-        totalDocLength = Build<TCoFold>(ctx, pos)
-            .Input(addedDocsArg)
-            .State(totalDocLength)
-            .UpdateHandler()
-                .Args({"doc", "state"})
-                .Body<TCoAdd>()
-                    .Left("state")
-                    .Right<TCoMember>()
-                        .Struct("doc")
-                        .Name().Build(NTableIndex::NFulltext::DocLengthColumn)
-                        .Build()
-                    .Build()
-                .Build()
-            .Done();
-        docCount = Build<TCoLength>(ctx, pos)
-            .List(addedDocsArg)
-            .Done();
+        deltaStreams.emplace_back(buildDeltaMap(addedDocsArg, true));
     }
     if (removedDocs) {
-        const auto removedDocsArg = Build<TCoArgument>(ctx, pos).Name("added").Done();
+        const auto removedDocsArg = Build<TCoArgument>(ctx, pos).Name("removed_docs").Done();
         inputs.push_back(removedDocs.Cast());
         args.push_back(removedDocsArg);
-        totalDocLength = Build<TCoFold>(ctx, pos)
-            .Input(removedDocsArg)
-            .State(totalDocLength)
-            .UpdateHandler()
-                .Args({"doc", "state"})
-                .Body<TCoSub>()
-                    .Left("state")
-                    .Right<TCoMember>()
-                        .Struct("doc")
-                        .Name().Build(NTableIndex::NFulltext::DocLengthColumn)
-                        .Build()
+        deltaStreams.emplace_back(buildDeltaMap(removedDocsArg, false));
+    }
+
+    auto mergedDeltas = Build<TCoExtend>(ctx, pos)
+        .Add(deltaStreams)
+        .Done();
+
+    auto preMapArg = TCoArgument(ctx.NewArgument(pos, "row"));
+    auto keySelArg = TCoArgument(ctx.NewArgument(pos, "row"));
+    auto initKeyArg = TCoArgument(ctx.NewArgument(pos, "key"));
+    auto initRowArg = TCoArgument(ctx.NewArgument(pos, "row"));
+    auto updateKeyArg = TCoArgument(ctx.NewArgument(pos, "key"));
+    auto updateRowArg = TCoArgument(ctx.NewArgument(pos, "row"));
+    auto updateAggregateArg = TCoArgument(ctx.NewArgument(pos, "aggr"));
+    auto finishKeyArg = TCoArgument(ctx.NewArgument(pos, "key"));
+    auto finishAggregateArg = TCoArgument(ctx.NewArgument(pos, "aggr"));
+
+    TVector<TExprBase> keyTuples;
+    for (const auto& column : prefixColumns) {
+        auto columnAtom = ctx.NewAtom(pos, column);
+        keyTuples.emplace_back(Build<TCoNameValueTuple>(ctx, pos)
+            .Name(columnAtom)
+            .Value<TCoMember>()
+                .Struct(keySelArg)
+                .Name(columnAtom)
+                .Build()
+            .Done());
+    }
+
+    auto initAggregate = Build<TCoAsStruct>(ctx, pos)
+        .Add<TCoNameValueTuple>()
+            .Name().Build(NTableIndex::NFulltext::DocCountColumn)
+            .Value<TCoMember>()
+                .Struct(initRowArg)
+                .Name().Build(docCountDeltaColumn)
+                .Build()
+            .Build()
+        .Add<TCoNameValueTuple>()
+            .Name().Build(NTableIndex::NFulltext::SumDocLengthColumn)
+            .Value<TCoMember>()
+                .Struct(initRowArg)
+                .Name().Build(sumLenDeltaColumn)
+                .Build()
+            .Build()
+        .Done();
+
+    auto updateAggregate = Build<TCoAsStruct>(ctx, pos)
+        .Add<TCoNameValueTuple>()
+            .Name().Build(NTableIndex::NFulltext::DocCountColumn)
+            .Value<TCoAdd>()
+                .Left<TCoMember>()
+                    .Struct(updateAggregateArg)
+                    .Name().Build(NTableIndex::NFulltext::DocCountColumn)
+                    .Build()
+                .Right<TCoMember>()
+                    .Struct(updateRowArg)
+                    .Name().Build(docCountDeltaColumn)
                     .Build()
                 .Build()
-            .Done();
-        docCount = Build<TCoSub>(ctx, pos)
-            .Left(docCount)
-            .Right<TCoLength>()
-                .List(removedDocsArg)
+            .Build()
+        .Add<TCoNameValueTuple>()
+            .Name().Build(NTableIndex::NFulltext::SumDocLengthColumn)
+            .Value<TCoAdd>()
+                .Left<TCoMember>()
+                    .Struct(updateAggregateArg)
+                    .Name().Build(NTableIndex::NFulltext::SumDocLengthColumn)
+                    .Build()
+                .Right<TCoMember>()
+                    .Struct(updateRowArg)
+                    .Name().Build(sumLenDeltaColumn)
+                    .Build()
                 .Build()
-            .Done();
+            .Build()
+        .Done();
+
+    TVector<TExprBase> finishTuples;
+    for (const auto& column : prefixColumns) {
+        auto columnAtom = ctx.NewAtom(pos, column);
+        finishTuples.emplace_back(Build<TCoNameValueTuple>(ctx, pos)
+            .Name(columnAtom)
+            .Value<TCoMember>()
+                .Struct(finishKeyArg)
+                .Name(columnAtom)
+                .Build()
+            .Done());
     }
+    finishTuples.emplace_back(Build<TCoNameValueTuple>(ctx, pos)
+        .Name().Build(NTableIndex::NFulltext::DocCountColumn)
+        .Value<TCoMember>()
+            .Struct(finishAggregateArg)
+            .Name().Build(NTableIndex::NFulltext::DocCountColumn)
+            .Build()
+        .Done());
+    finishTuples.emplace_back(Build<TCoNameValueTuple>(ctx, pos)
+        .Name().Build(NTableIndex::NFulltext::SumDocLengthColumn)
+        .Value<TCoMember>()
+            .Struct(finishAggregateArg)
+            .Name().Build(NTableIndex::NFulltext::SumDocLengthColumn)
+            .Build()
+        .Done());
+
+    auto combinedRows = Build<TCoCombineByKey>(ctx, pos)
+        .Input(mergedDeltas)
+        .PreMapLambda<TCoLambda>()
+            .Args({preMapArg})
+            .Body<TCoJust>()
+                .Input(preMapArg)
+                .Build()
+            .Build()
+        .KeySelectorLambda<TCoLambda>()
+            .Args({keySelArg})
+            .Body<TCoAsStruct>()
+                .Add(keyTuples)
+                .Build()
+            .Build()
+        .InitHandlerLambda<TCoLambda>()
+            .Args({initKeyArg, initRowArg})
+            .Body(initAggregate)
+            .Build()
+        .UpdateHandlerLambda<TCoLambda>()
+            .Args({updateKeyArg, updateRowArg, updateAggregateArg})
+            .Body(updateAggregate)
+            .Build()
+        .FinishHandlerLambda<TCoLambda>()
+            .Args({finishKeyArg, finishAggregateArg})
+            .Body<TCoJust>()
+                .Input<TCoAsStruct>()
+                    .Add(finishTuples)
+                    .Build()
+                .Build()
+            .Build()
+        .Done();
 
     auto mergeStage = Build<TDqStage>(ctx, pos)
         .Inputs()
@@ -634,23 +918,8 @@ TExprBase BuildFulltextStatsUpsert(const TKikimrTableDescription& statsTable,
             .Build()
         .Program()
             .Args(args)
-            .Body<TCoIterator>()
-                .List<TCoAsList>()
-                    .Add<TCoAsStruct>()
-                        .Add<TCoNameValueTuple>()
-                            .Name().Build(NTableIndex::NFulltext::IdColumn)
-                            .Value(zero)
-                            .Build()
-                        .Add<TCoNameValueTuple>()
-                            .Name().Build(NTableIndex::NFulltext::SumDocLengthColumn)
-                            .Value(totalDocLength)
-                            .Build()
-                        .Add<TCoNameValueTuple>()
-                            .Name().Build(NTableIndex::NFulltext::DocCountColumn)
-                            .Value(docCount)
-                            .Build()
-                        .Build()
-                    .Build()
+            .Body<TCoToStream>()
+                .Input(combinedRows)
                 .Build()
             .Build()
         .Settings().Build()
@@ -662,6 +931,14 @@ TExprBase BuildFulltextStatsUpsert(const TKikimrTableDescription& statsTable,
             .Index().Build("0")
             .Build()
         .Done();
+
+    TVector<TStringBuf> statsColumnNames;
+    for (const auto& column : prefixColumns) {
+        statsColumnNames.emplace_back(column);
+    }
+    statsColumnNames.emplace_back(NTableIndex::NFulltext::DocCountColumn);
+    statsColumnNames.emplace_back(NTableIndex::NFulltext::SumDocLengthColumn);
+    const auto statsColumns = BuildColumnsList(statsColumnNames, pos, ctx);
 
     return Build<TKqlUpsertRows>(ctx, pos)
         .Table(statsTableNode)

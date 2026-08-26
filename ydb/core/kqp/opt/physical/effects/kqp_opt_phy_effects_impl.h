@@ -128,6 +128,10 @@ std::pair<NYql::NNodes::TExprBase, NYql::NNodes::TExprBase> BuildVectorIndexPref
 
 bool FulltextUsesRowIdAsDocId(const NYql::TIndexDescription* indexDesc);
 
+// Number of leading prefix columns of a fulltext index (its key columns minus the trailing text
+// column). Zero for a non-prefixed index.
+size_t FulltextPrefixColumnsCount(const NYql::TIndexDescription* indexDesc);
+
 void AddFulltextDocIdColumns(const NYql::TIndexDescription* indexDesc,
     TVector<TStringBuf>& indexTableColumns, THashSet<TStringBuf>& indexTableColumnsSet);
 
@@ -151,6 +155,7 @@ NYql::NNodes::TExprBase BuildFulltextDictUpsert(const NYql::TKikimrTableDescript
     const NYql::NNodes::TExprBase& tokenRows, NYql::TPositionHandle pos, NYql::TExprContext& ctx);
 
 NYql::NNodes::TExprBase BuildFulltextStatsUpsert(const NYql::TKikimrTableDescription& statsTable,
+    const NYql::TIndexDescription* indexDesc,
     const NYql::NNodes::TMaybeNode<NYql::NNodes::TExprBase>& addedDocs,
     const NYql::NNodes::TMaybeNode<NYql::NNodes::TExprBase>& removedDocs,
     NYql::TPositionHandle pos, NYql::TExprContext& ctx);

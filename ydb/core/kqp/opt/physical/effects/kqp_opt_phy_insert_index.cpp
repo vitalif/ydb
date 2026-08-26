@@ -256,11 +256,13 @@ TExprBase KqpBuildInsertIndexStages(TExprBase node, TExprContext& ctx, const TKq
                     false /*forDelete*/, insert.Pos(), ctx);
                 const bool withRelevance = indexDesc->Type == TIndexDescription::EType::GlobalFulltextRelevance;
                 if (withRelevance) {
-                    // Update dictionary rows
-                    const auto& dictTable = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, TStringBuilder() << insert.Table().Path().Value()
-                        << "/" << indexDesc->Name << "/" << NKikimr::NTableIndex::NFulltext::DictTable);
-                    auto dictRows = BuildFulltextDictRows(*upsertIndexRows, false /*useSum*/, true /*useStage*/, insert.Pos(), ctx);
-                    effects.emplace_back(BuildFulltextDictUpsert(dictTable, dictRows, insert.Pos(), ctx));
+                    if (FulltextPrefixColumnsCount(indexDesc) == 0) {
+                        // Update dictionary rows
+                        const auto& dictTable = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, TStringBuilder() << insert.Table().Path().Value()
+                            << "/" << indexDesc->Name << "/" << NKikimr::NTableIndex::NFulltext::DictTable);
+                        auto dictRows = BuildFulltextDictRows(*upsertIndexRows, false /*useSum*/, true /*useStage*/, insert.Pos(), ctx);
+                        effects.emplace_back(BuildFulltextDictUpsert(dictTable, dictRows, insert.Pos(), ctx));
+                    }
                     // Insert document rows
                     const auto& docsTable = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, TStringBuilder() << insert.Table().Path().Value()
                         << "/" << indexDesc->Name << "/" << NKikimr::NTableIndex::NFulltext::DocsTable);
@@ -278,7 +280,7 @@ TExprBase KqpBuildInsertIndexStages(TExprBase node, TExprContext& ctx, const TKq
                     // Update statistics
                     const auto& statsTable = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, TStringBuilder() << insert.Table().Path().Value()
                         << "/" << indexDesc->Name << "/" << NKikimr::NTableIndex::NFulltext::StatsTable);
-                    effects.emplace_back(BuildFulltextStatsUpsert(statsTable, docsRows, nullptr, insert.Pos(), ctx));
+                    effects.emplace_back(BuildFulltextStatsUpsert(statsTable, indexDesc, docsRows, nullptr, insert.Pos(), ctx));
                 }
                 break;
             }

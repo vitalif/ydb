@@ -6973,11 +6973,11 @@ Y_UNIT_TEST(SelectWithFulltextRelevancePrefixedPerPrefixStats) {
         {{"dogs", {}}});
 }
 
-Y_UNIT_TEST_TWIN(SelectWithFulltextRelevancePrefixedWriteMaintenance, KeyPart) {
+Y_UNIT_TEST_QUAD(SelectWithFulltextRelevancePrefixedWriteMaintenance, Compact, KeyPart) {
     // Online write maintenance for a prefixed relevance index must keep the per-prefix BM25 statistics
     // (DocCount / SumDocLength) in sync. INSERT / UPDATE / DELETE on one prefix change that prefix's
-    // scores while other prefixes stay isolated. Plain format only: compact relevance is build-only.
-    auto kikimr = KikimrPrefix(true);
+    // scores while other prefixes stay isolated.
+    auto kikimr = KikimrPrefix(Compact);
     auto db = kikimr.GetQueryClient();
 
     auto exec = [&](const TString& q) {

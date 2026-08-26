@@ -123,11 +123,13 @@ TExprBase BuildDeleteIndexStagesImpl(const TKikimrTableDescription& table,
                     true /*forDelete*/, del.Pos(), ctx);
                 const bool withRelevance = indexDesc->Type == TIndexDescription::EType::GlobalFulltextRelevance;
                 if (withRelevance) {
-                    // Update dictionary rows
-                    const auto& dictTable = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, TStringBuilder() << del.Table().Path().Value()
-                        << "/" << indexDesc->Name << "/" << NKikimr::NTableIndex::NFulltext::DictTable);
-                    auto dictRows = BuildFulltextDictRows(deleteIndexKeys, false /*useSum*/, true /*useStage*/, del.Pos(), ctx);
-                    effects.emplace_back(BuildFulltextDictUpsert(dictTable, dictRows, del.Pos(), ctx));
+                    if (FulltextPrefixColumnsCount(indexDesc) == 0) {
+                        // Update dictionary rows
+                        const auto& dictTable = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, TStringBuilder() << del.Table().Path().Value()
+                            << "/" << indexDesc->Name << "/" << NKikimr::NTableIndex::NFulltext::DictTable);
+                        auto dictRows = BuildFulltextDictRows(deleteIndexKeys, false /*useSum*/, true /*useStage*/, del.Pos(), ctx);
+                        effects.emplace_back(BuildFulltextDictUpsert(dictTable, dictRows, del.Pos(), ctx));
+                    }
                     // Rows in deleteIndexKeys include __ydb_freq, but we don't need it for delete keys
                     deleteIndexKeys = BuildFulltextPostingKeys(table, indexDesc, deleteIndexKeys, del.Pos(), ctx);
                     // Delete document rows. The docs table is keyed by the doc-id, which is
@@ -153,7 +155,7 @@ TExprBase BuildDeleteIndexStagesImpl(const TKikimrTableDescription& table,
                     TVector<TStringBuf> docsColumns;
                     auto docsRows = BuildFulltextDocsRows(table, indexDesc, deletePrecompute,
                         indexTableColumnsSet, docsColumns, true /*forDelete*/, del.Pos(), ctx);
-                    effects.emplace_back(BuildFulltextStatsUpsert(statsTable, nullptr, docsRows, del.Pos(), ctx));
+                    effects.emplace_back(BuildFulltextStatsUpsert(statsTable, indexDesc, nullptr, docsRows, del.Pos(), ctx));
                 }
                 break;
             }

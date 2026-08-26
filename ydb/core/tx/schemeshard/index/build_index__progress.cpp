@@ -2266,7 +2266,8 @@ private:
             ev->Record.SetReadShadowData(true);
         }
 
-        if (buildInfo.IndexType == NKikimrSchemeOp::EIndexType::EIndexTypeGlobalFulltextRelevance) {
+        if (buildInfo.IndexType == NKikimrSchemeOp::EIndexType::EIndexTypeGlobalFulltextRelevance &&
+            !buildInfo.IsBuildFulltextPrefixedRelevance()) {
             path.Rise().Dive(NTableIndex::NFulltext::DictTable);
             ev->Record.SetDictTableName(path.PathString());
         }
@@ -3382,6 +3383,8 @@ private:
         //   None -> END
         // - GlobalFulltextRelevance:
         //   None -> Stats -> Dict -> Borders -> END
+        // - prefixed GlobalFulltextRelevance:
+        //   None -> Dict -> PrefixBorders -> END
         // - GlobalFulltextCompact / GlobalJsonCompact:
         //   None -> Dict -> END
         // - rowid GlobalFulltextCompact / rowid GlobalJsonCompact:
@@ -3472,7 +3475,8 @@ private:
             if (done) {
                 YDB_LOG_DEBUG(LogPrefix << "FillFulltextIndex Dictionary Done");
                 NIceDb::TNiceDb db{txc.DB};
-                if (buildInfo.IndexType == NKikimrSchemeOp::EIndexType::EIndexTypeGlobalFulltextRelevance) {
+                if (buildInfo.IndexType == NKikimrSchemeOp::EIndexType::EIndexTypeGlobalFulltextRelevance &&
+                    !buildInfo.IsBuildFulltextPrefixedRelevance()) {
                     buildInfo.Sample.State = TIndexBuildInfo::TSample::EState::Collect;
                     buildInfo.SubState = TIndexBuildInfo::ESubState::FulltextIndexBorders;
                     done = false;

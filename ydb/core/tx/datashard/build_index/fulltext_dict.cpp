@@ -682,7 +682,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildFulltextDictRequest::TPtr& ev,
         }
 
         if (request.GetIndexType() == NKikimrTxDataShard::EFulltextIndexType::FulltextRelevance) {
-            if (!request.GetDictTableName()) {
+            if (!request.GetDictTableName() && request.PrefixColumnsSize() == 0) {
                 badRequest(TStringBuilder() << "Empty output dictionary table name");
             }
         } else if (request.GetIndexType() == NKikimrTxDataShard::EFulltextIndexType::FulltextCompact ||

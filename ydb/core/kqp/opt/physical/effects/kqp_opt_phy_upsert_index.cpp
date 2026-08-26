@@ -1104,7 +1104,9 @@ TMaybeNode<TExprList> KqpPhyUpsertIndexEffectsImpl(TKqpPhyUpsertIndexMode mode, 
                     upsertIndexRows = BuildFulltextIndexRows(table, indexDesc, upsertPrecompute, indexTableColumnsSet,
                         indexTableColumns, false /*forDelete*/, pos, ctx);
                     if (withRelevance) {
-                        fulltextDictDelta.push_back(upsertIndexRows);
+                        if (FulltextPrefixColumnsCount(indexDesc) == 0) {
+                            fulltextDictDelta.push_back(upsertIndexRows);
+                        }
                         // Insert document rows. Use indexTableColumnsSet (the columns actually present
                         // in upsertPrecompute) rather than inputColumnsSet: the doc-id (__ydb_row_id)
                         // and un-updated covered columns come from the table lookup, not the input.
@@ -1145,7 +1147,7 @@ TMaybeNode<TExprList> KqpPhyUpsertIndexEffectsImpl(TKqpPhyUpsertIndexMode mode, 
                 // Update fulltext stats table
                 const auto& statsTable = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, TStringBuilder() << mainTableNode.Path().Value()
                     << "/" << indexDesc->Name << "/" << NKikimr::NTableIndex::NFulltext::StatsTable);
-                effects.emplace_back(BuildFulltextStatsUpsert(statsTable, addedDocs, removedDocs, pos, ctx));
+                effects.emplace_back(BuildFulltextStatsUpsert(statsTable, indexDesc, addedDocs, removedDocs, pos, ctx));
             }
 
             auto indexUpsert = Build<TKqlUpsertRows>(ctx, pos)
