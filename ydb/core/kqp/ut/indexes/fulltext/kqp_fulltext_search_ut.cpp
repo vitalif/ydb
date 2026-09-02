@@ -206,7 +206,7 @@ void DropIndex(NQuery::TQueryClient& db) {
 }
 
 Y_UNIT_TEST(SelectWithAnalyzerPresets) {
-    auto kikimr = Kikimr(false);
+    auto kikimr = Kikimr(true);
     auto db = kikimr.GetQueryClient();
 
     auto execute = [&](const TString& query) {
@@ -5249,26 +5249,11 @@ namespace {
 
 TKikimrRunner KikimrRowIdOptIn() {
     NKikimrConfig::TFeatureFlags featureFlags;
-    featureFlags.SetEnableFulltextIndex(true);
-    featureFlags.SetEnableCompactFulltextIndex(false);
     featureFlags.SetEnableUniqConstraint(true);
     // EnableAddUniqueIndex gates `ALTER TABLE ADD INDEX ... GLOBAL UNIQUE`. The unique index over
     // __ydb_row_id is added after the table exists, so this flag must be on.
     featureFlags.SetEnableAddUniqueIndex(true);
     // Gates using __ydb_row_id as doc_id for fulltext indexes over a non-integer PK.
-    featureFlags.SetEnableFulltextIndexRowId(true);
-    auto settings = TKikimrSettings().SetFeatureFlags(featureFlags);
-    settings.AppConfig.MutableTableServiceConfig()
-        ->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
-    return TKikimrRunner(settings);
-}
-
-TKikimrRunner KikimrRowIdOptInCompact() {
-    NKikimrConfig::TFeatureFlags featureFlags;
-    featureFlags.SetEnableFulltextIndex(true);
-    featureFlags.SetEnableCompactFulltextIndex(true);
-    featureFlags.SetEnableUniqConstraint(true);
-    featureFlags.SetEnableAddUniqueIndex(true);
     featureFlags.SetEnableFulltextIndexRowId(true);
     auto settings = TKikimrSettings().SetFeatureFlags(featureFlags);
     settings.AppConfig.MutableTableServiceConfig()
@@ -5436,7 +5421,7 @@ Y_UNIT_TEST(SelectAfterUniqueIndexImplTableSchemaVersionBump) {
 Y_UNIT_TEST(SelectWithFulltextMatch_RowIdOptIn_CompactAutoProvision) {
     // Custom-PK table with NO pre-created __ydb_row_id infrastructure: building a compact fulltext
     // index must auto-provision the __ydb_row_id column + unique index, then build + serve in rowid mode.
-    auto kikimr = KikimrRowIdOptInCompact();
+    auto kikimr = KikimrRowIdOptIn();
     auto db = kikimr.GetQueryClient();
 
     {
@@ -5486,7 +5471,7 @@ Y_UNIT_TEST(SelectWithFulltextMatch_RowIdOptIn_CompactAutoProvision) {
 Y_UNIT_TEST(SelectWithFulltextMatch_RowIdOptIn_CompactStringPk) {
     // Compact rowid mode over a String (non-Utf8) primary key: the unique-index resolve must round-trip
     // the seq -> __ydb_row_id -> String PK correctly.
-    auto kikimr = KikimrRowIdOptInCompact();
+    auto kikimr = KikimrRowIdOptIn();
     auto db = kikimr.GetQueryClient();
 
     {
@@ -5536,7 +5521,7 @@ Y_UNIT_TEST(SelectWithFulltextMatch_RowIdOptIn_CompactStringPk) {
 Y_UNIT_TEST(SelectWithFulltextMatch_RowIdOptIn_CompactCompositePk) {
     // Compact rowid mode over a composite (Uint64, Utf8) primary key: the unique-index resolve must
     // return all PK cells, so the reconstructed row_id has to map back to the full composite key.
-    auto kikimr = KikimrRowIdOptInCompact();
+    auto kikimr = KikimrRowIdOptIn();
     auto db = kikimr.GetQueryClient();
 
     {
