@@ -182,6 +182,26 @@ message FulltextIndexSettings {
         STANDARD = 4;
     }
 
+    // Specifies how synonyms are applied to a fulltext index
+    enum SynonymsMode {
+        SYNONYMS_UNSPECIFIED = 0;
+
+        // Every word is replaced by its 'canonical' synonym during indexing
+        // and searching, synonyms table must have PK = field 1: source word,
+        // field 2 is the canonical form.
+        // I.e. 'car' -> 'vehicle'.
+        // 'car' and 'vehicle' become undistinguishable and can be found by
+        // both words.
+        COLLAPSE = 1;
+
+        // All synonyms are added to each word during indexing only, synonyms
+        // table must have PK = 2 fields: source word + synonym.
+        // I.e. 'car' -> 'car' + 'vehicle'.
+        // 'car' can be found both by 'car' and 'vehicle', but 'vehicle' can
+        // only be found by 'vehicle'.
+        EXPAND = 2;
+    }
+
     // Represents text analyzers settings
     message Analyzers {
         // See Tokenizer enum
@@ -258,6 +278,15 @@ message FulltextIndexSettings {
         //   Tokens: ["мороженое", "уже"]
         //   Output: ["мороженый", "узкий"]
         optional bool use_filter_superlemmer = 141;
+
+        // Custom stopwords specified in a separate user table.
+        optional string stopwords_table = 142;
+
+        // Custom synonyms specified in a separate user table.
+        optional string synonyms_table = 143;
+
+        // Synonyms application mode.
+        optional SynonymsMode synonyms_mode = 144;
     }
 
     // Represents text analyzers settings for a specific column

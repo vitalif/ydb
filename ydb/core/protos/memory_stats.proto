@@ -42,4 +42,10 @@ message TMemoryStats {
 
     optional uint64 CompactionDemand = 30;
     optional uint64 CompactionReclaimable = 31;
+
+    optional uint64 FulltextDictCacheConsumption = 32;
+    optional uint64 FulltextDictCacheLimit = 33;
+
+    optional uint64 FulltextDictCacheDemand = 34;
+    optional uint64 FulltextDictCacheReclaimable = 35;
 }

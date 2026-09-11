@@ -17,6 +17,8 @@ enum class EMemoryConsumerKind {
     ColumnTablesPortionsMetaDataCache,
 
     QueryExecution,
+
+    FulltextDictCache,
 };
 
 struct TConsumerReport {

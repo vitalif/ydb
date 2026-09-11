@@ -175,6 +175,7 @@ MEMORY_STATS_WRITER(MemTable)
 MEMORY_STATS_WRITER(SharedCache)
 MEMORY_STATS_WRITER(Compaction)
 MEMORY_STATS_WRITER(QueryExecution)
+MEMORY_STATS_WRITER(FulltextDictCache)
 
 #undef MEMORY_STATS_WRITER
 
@@ -308,6 +309,17 @@ constexpr TConsumerTraits ConsumerTraits[] = {
         .WriteStats = &WriteQueryExecutionStats,
         .StatsSummed = true,
         .StatsWithLimit = false,
+    },
+    {
+        .Kind = EMemoryConsumerKind::FulltextDictCache,
+        .ElasticLimit = false,
+        .CanZeroLimit = false,
+        .GetMinBytes = &GetFulltextDictCacheLimitBytes,
+        .GetMaxBytes = &GetFulltextDictCacheLimitBytes,
+        .LimitDelivery = ELimitDelivery::LimitShares,
+        .WriteStats = &WriteFulltextDictCacheStats,
+        .StatsSummed = false,
+        .StatsWithLimit = true,
     },
 };
 

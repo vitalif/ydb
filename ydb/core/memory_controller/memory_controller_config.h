@@ -204,4 +204,10 @@ inline ui64 GetPortionsMetaDataCacheLimitBytes(const NKikimrConfig::TMemoryContr
     return GetFraction(ColumnTablesPortionsMetaDataCacheFraction,
         GetPercent(ColumnTablesCachesPercentFromShared, GetSharedCacheMaxBytes(config, hardLimitBytes)));
 }
+
+// The fulltext dictionary cache keeps TFulltextDictCacheConfig::LimitBytes as its starting budget
+// until the memory controller configures it, so mirror that default here.
+inline ui64 GetFulltextDictCacheLimitBytes(const NKikimrConfig::TMemoryControllerConfig&, const ui64) {
+    return 100_MB;
+}
 }
