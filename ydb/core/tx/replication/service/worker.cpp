@@ -184,7 +184,9 @@ class TWorker: public TActorBootstrapped<TWorker> {
         std::function<IActor*(void)> CreateFn;
         TActorId ActorId;
         bool InitDone;
+        bool RecreateScheduled = false;
         ui32 CreateAttempt;
+        ui32 RecreateAttempt = 0;
 
     public:
         explicit TActorInfo(std::function<IActor*(void)>&& createFn)
@@ -203,6 +205,7 @@ class TWorker: public TActorBootstrapped<TWorker> {
         }
 
         void Register(IActorOps* ops) {
+            RecreateScheduled = false;
             ActorId = ops->RegisterWithSameMailbox(CreateFn());
             ops->Send(ActorId, new TEvWorker::TEvHandshake());
             InitDone = false;
@@ -219,6 +222,29 @@ class TWorker: public TActorBootstrapped<TWorker> {
 
         ui32 GetCreateAttempt() const {
             return CreateAttempt;
+        }
+
+        bool IsRecreateScheduled() const {
+            return RecreateScheduled;
+        }
+
+        void SetRecreateScheduled() {
+            RecreateScheduled = true;
+        }
+
+        // The delay before registering a replacement grows exponentially while the actor keeps
+        // failing. It is reset only when the actor makes progress, never on a mere handshake.
+        TDuration NextRecreateDelay() {
+            const auto shift = Min(RecreateAttempt, RecreateDelayMaxShift);
+            const auto micros = Min(RecreateDelayBaseMicros << shift, RecreateDelayCapMicros);
+            if (RecreateAttempt < RecreateDelayMaxShift) {
+                ++RecreateAttempt;
+            }
+            return TDuration::MicroSeconds(micros);
+        }
+
+        void ResetRecreateAttempt() {
+            RecreateAttempt = 0;
         }
     };
 
@@ -458,6 +484,9 @@ class TWorker: public TActorBootstrapped<TWorker> {
             PendingWriterCheckpoint = offset;
             SourceOffsetCommitStarted = TlsActivationContext->Now();
         }
+
+        // The writer has applied a batch, so the next failure starts the backoff from scratch.
+        Writer.ResetRecreateAttempt();
 
         if (Reader) {
             CommitSource(*PendingWriterCheckpoint);
@@ -830,6 +859,7 @@ class TWorker: public TActorBootstrapped<TWorker> {
         // record proves that its post-schema checkpoint completed.
         ReaderSessionStarted = true;
         ReaderCommittedOffset = ev->Get()->CommittedOffset;
+        Reader.ResetRecreateAttempt();
         if (TrackSourceOffsets) {
             if (PersistedSourceOffset && *ReaderCommittedOffset > *PersistedSourceOffset) {
                 SourceOffsetMismatch = TStringBuilder()
@@ -919,11 +949,21 @@ class TWorker: public TActorBootstrapped<TWorker> {
 
     void MaybeRecreateActor(TEvWorker::TEvGone::TPtr& ev, TActorInfo& info) {
         switch (ev->Get()->Status) {
-        case TEvWorker::TEvGone::UNAVAILABLE:
-            if (info.GetCreateAttempt() < MaxAttempts) {
-                return info.Register(this);
+        case TEvWorker::TEvGone::UNAVAILABLE: {
+            if (info.GetCreateAttempt() >= MaxAttempts) {
+                return Leave(ev);
             }
-            [[fallthrough]];
+            if (info.IsRecreateScheduled()) {
+                return;
+            }
+            const auto delay = info.NextRecreateDelay();
+            YDB_LOG_INFO("Delay actor recreation",
+                {"sender", ev->Sender},
+                {"delay", delay});
+            info.SetRecreateScheduled();
+            Schedule(delay, new TEvents::TEvWakeup(&info == &Reader ? CreateReaderWakeupTag : CreateWriterWakeupTag));
+            return;
+        }
         default:
             return Leave(ev);
         }
@@ -982,6 +1022,12 @@ class TWorker: public TActorBootstrapped<TWorker> {
     }
 
     void HandleWakeup(TEvents::TEvWakeup::TPtr& ev) {
+        if (ev->Get()->Tag == CreateReaderWakeupTag) {
+            return Reader.Register(this);
+        }
+        if (ev->Get()->Tag == CreateWriterWakeupTag) {
+            return Writer.Register(this);
+        }
         if (ev->Get()->Tag == LagReportWakeupTag) {
             return ReportLag();
         }
@@ -1132,6 +1178,12 @@ private:
     static constexpr TDuration LagReportInterval = TDuration::Seconds(7);
     static constexpr ui64 LagReportWakeupTag = 0;
     static constexpr ui64 SourceOffsetCommitWakeupTag = 1;
+    static constexpr ui64 CreateReaderWakeupTag = 2;
+    static constexpr ui64 CreateWriterWakeupTag = 3;
+
+    static constexpr ui64 RecreateDelayBaseMicros = 50 * 1000;
+    static constexpr ui64 RecreateDelayCapMicros = 5 * 1000 * 1000;
+    static constexpr ui32 RecreateDelayMaxShift = 16;
 
     const TActorId Parent;
     TActorInfo Reader;
