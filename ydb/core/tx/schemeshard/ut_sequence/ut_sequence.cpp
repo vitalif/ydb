@@ -234,6 +234,7 @@ const NKikimrSchemeOp::TTableDescription* FindCreateTable(
         runtime.SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
         runtime.SetLogPriority(NKikimrServices::SEQUENCESHARD, NActors::NLog::PRI_TRACE);
 
+        // StatusInvalidParameter: Cannot create sequence 'seq1' which is not used by any column
         TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
             TableDescription {
                 Name: "Table"
@@ -251,14 +252,7 @@ const NKikimrSchemeOp::TTableDescription* FindCreateTable(
             SequenceDescription {
                 Name: "seq2"
             }
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        TestLs(runtime, "/MyRoot/Table/seq1", TDescribeOptionsBuilder().SetShowPrivateTable(true), NLs::PathExist);
-        TestLs(runtime, "/MyRoot/Table/seq2", TDescribeOptionsBuilder().SetShowPrivateTable(true), NLs::PathExist);
-
-        TestDropTable(runtime, ++txId, "/MyRoot", "Table");
-        env.TestWaitNotification(runtime, txId);
+        )", {NKikimrScheme::StatusInvalidParameter});
 
         TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
     }
@@ -515,6 +509,23 @@ const NKikimrSchemeOp::TTableDescription* FindCreateTable(
         const auto* column = FindColumn(table, "id");
         UNIT_ASSERT(column);
         UNIT_ASSERT_VALUES_EQUAL(column->GetDefaultFromSequence(), "myseq");
+    }
+
+    Y_UNIT_TEST(CreateTableWithUnusedSequenceRejected) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+                Name: "Table"
+                Columns { Name: "id" Type: "Uint64" }
+                KeyColumnNames: ["id"]
+            }
+            SequenceDescription {
+                Name: "myseq"
+            }
+        )", {{NKikimrScheme::StatusInvalidParameter, "which is not used by any column"}});
     }
 
     // A fulltext index in row-id mode relies on two sequences: `_seq___ydb_row_id` on the main table
@@ -984,213 +995,65 @@ const NKikimrSchemeOp::TTableDescription* FindCreateTable(
 
         TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
             TableDescription {
-                Name: "Table1"
-                Columns { Name: "key"   Type: "Int64" }
-                Columns { Name: "value1" Type: "Int64" }
-                Columns { Name: "value2" Type: "Int32" }
+                Name: "Table"
+                Columns { Name: "key"    Type: "Int64" }
+                Columns { Name: "value1" Type: "Int64" DefaultFromSequence: "_serial_column_value1" }
+                Columns { Name: "value2" Type: "Int64" DefaultFromSequence: "_serial_column_value2" }
                 KeyColumnNames: ["key"]
             }
+            SequenceDescription {
+                Name: "_serial_column_value1"
+                MinValue: 1
+            }
+            SequenceDescription {
+                Name: "_serial_column_value2"
+                MinValue: 1
+            }
         )");
-
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table2"
-            Columns { Name: "key"   Type: "Int64" }
-            Columns { Name: "value1" Type: "Int64" }
-            Columns { Name: "value2" Type: "Int64" }
-            KeyColumnNames: ["key"]
-        )");
-
         env.TestWaitNotification(runtime, txId);
 
+        // Switching the column to another sequence of the same table is not allowed.
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "value1" DefaultFromSequence: "_serial_column_value2" }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Cannot change default value of serial column 'value1'"}});
+
+        // Neither is referring to a standalone sequence.
         TestCreateSequence(runtime, ++txId, "/MyRoot", R"(
-            Name: "seq1"
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        TestCreateSequence(runtime, ++txId, "/MyRoot", R"(
-            Name: "seq2"
+            Name: "external"
         )");
         env.TestWaitNotification(runtime, txId);
 
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table1"
-            Columns { Name: "key" DefaultFromSequence: "/MyRoot/seq1" }
-        )");
-        env.TestWaitNotification(runtime, txId);
+            Name: "Table"
+            Columns { Name: "value1" DefaultFromSequence: "/MyRoot/external" }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Cannot change default value of serial column 'value1'"}});
 
+        // Resetting the default or replacing it with a literal is not allowed either.
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table1"
-            Columns { Name: "value1" DefaultFromSequence: "/MyRoot/seq1" }
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table1"
-            Columns { Name: "value2" DefaultFromSequence: "/MyRoot/seq1" }
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table2"
-            Columns { Name: "value1" DefaultFromSequence: "/MyRoot/seq1" }
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table2"
-            Columns { Name: "value2" DefaultFromSequence: "/MyRoot/seq1" }
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table2"
-            Columns { Name: "value1" DefaultFromSequence: "/MyRoot/seq3" }
-        )", {TEvSchemeShard::EStatus::StatusPathDoesNotExist});
-
-        auto table1 = DescribePath(runtime, "/MyRoot/Table1")
-            .GetPathDescription()
-            .GetTable();
-
-        for (const auto& column: table1.GetColumns()) {
-            UNIT_ASSERT(column.HasDefaultFromSequence());
-            UNIT_ASSERT_VALUES_EQUAL(column.GetDefaultFromSequence(), "/MyRoot/seq1");
-
-            TestDescribeResult(DescribePath(runtime, column.GetDefaultFromSequence()),
-                {
-                    NLs::SequenceName("seq1"),
-                }
-            );
-        }
-
-        auto table2 = DescribePath(runtime, "/MyRoot/Table2")
-            .GetPathDescription()
-            .GetTable();
-
-        for (const auto& column: table2.GetColumns()) {
-            if (column.GetName() == "key") {
-                continue;
-            }
-            UNIT_ASSERT(column.HasDefaultFromSequence());
-            UNIT_ASSERT_VALUES_EQUAL(column.GetDefaultFromSequence(), "/MyRoot/seq1");
-
-            TestDescribeResult(DescribePath(runtime, column.GetDefaultFromSequence()),
-                {
-                    NLs::SequenceName("seq1"),
-                }
-            );
-        }
-
-        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table2"
-            Columns { Name: "value1" DefaultFromSequence: "/MyRoot/seq2" }
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        table2 = DescribePath(runtime, "/MyRoot/Table2")
-            .GetPathDescription()
-            .GetTable();
-
-        for (const auto& column: table2.GetColumns()) {
-            if (column.GetName() == "key") {
-                continue;
-            }
-            if (column.GetName() == "value1") {
-                UNIT_ASSERT(column.HasDefaultFromSequence());
-                UNIT_ASSERT_VALUES_EQUAL(column.GetDefaultFromSequence(), "/MyRoot/seq2");
-
-                TestDescribeResult(DescribePath(runtime, column.GetDefaultFromSequence()),
-                    {
-                        NLs::SequenceName("seq2"),
-                    }
-                );
-            } else if (column.GetName() == "value2") {
-                UNIT_ASSERT(column.HasDefaultFromSequence());
-                UNIT_ASSERT_VALUES_EQUAL(column.GetDefaultFromSequence(), "/MyRoot/seq1");
-
-                TestDescribeResult(DescribePath(runtime, column.GetDefaultFromSequence()),
-                    {
-                        NLs::SequenceName("seq1"),
-                    }
-                );
-            }
-        }
-
-        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table2"
-            Columns { Name: "key" DefaultFromSequence: "/MyRoot/seq2" }
+            Name: "Table"
             Columns { Name: "value1" EmptyDefault: NULL_VALUE }
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        table2 = DescribePath(runtime, "/MyRoot/Table2")
-            .GetPathDescription()
-            .GetTable();
-
-        for (const auto& column: table2.GetColumns()) {
-            if (column.GetName() == "key") {
-                UNIT_ASSERT(column.HasDefaultFromSequence());
-                UNIT_ASSERT_VALUES_EQUAL(column.GetDefaultFromSequence(), "/MyRoot/seq2");
-
-                TestDescribeResult(DescribePath(runtime, column.GetDefaultFromSequence()),
-                    {
-                        NLs::SequenceName("seq2"),
-                    }
-                );
-            }
-            if (column.GetName() == "value1") {
-                UNIT_ASSERT(!column.HasDefaultFromSequence());
-                UNIT_ASSERT(!column.HasDefaultFromLiteral());
-            } else if (column.GetName() == "value2") {
-                UNIT_ASSERT(column.HasDefaultFromSequence());
-                UNIT_ASSERT_VALUES_EQUAL(column.GetDefaultFromSequence(), "/MyRoot/seq1");
-
-                TestDescribeResult(DescribePath(runtime, column.GetDefaultFromSequence()),
-                    {
-                        NLs::SequenceName("seq1"),
-                    }
-                );
-            }
-        }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Cannot change default value of serial column 'value1'"}});
 
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table1"
-            Columns { Name: "key" EmptyDefault: NULL_VALUE }
-        )");
-        env.TestWaitNotification(runtime, txId);
+            Name: "Table"
+            Columns { Name: "value1" DefaultFromLiteral { type { type_id: INT64 } value { int64_value: 42 } } }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Cannot change default value of serial column 'value1'"}});
 
-        table1 = DescribePath(runtime, "/MyRoot/Table1")
-            .GetPathDescription()
-            .GetTable();
-
-        for (const auto& column: table1.GetColumns()) {
-            if (column.GetName() == "key") {
-                UNIT_ASSERT(!column.HasDefaultFromSequence());
-                UNIT_ASSERT(!column.HasDefaultFromLiteral());
-            }
-            if (column.GetName() == "value1") {
-                UNIT_ASSERT(column.HasDefaultFromSequence());
-                UNIT_ASSERT_VALUES_EQUAL(column.GetDefaultFromSequence(), "/MyRoot/seq1");
-
-                TestDescribeResult(DescribePath(runtime, column.GetDefaultFromSequence()),
-                    {
-                        NLs::SequenceName("seq1"),
-                    }
-                );
-            }
-        }
-
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table3"
-            Columns { Name: "key"   Type: "Int64" }
-            Columns { Name: "value" Type: "Bool" }
-            KeyColumnNames: ["key"]
-        )");
-        env.TestWaitNotification(runtime, txId);
-
+        // Other alters of the table (and of the very same column) still work.
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table3"
-            Columns { Name: "value" DefaultFromSequence: "/MyRoot/seq1" }
-        )", {{NKikimrScheme::StatusInvalidParameter, "Column 'value' is of type Bool but default expression is of type Int64"}});
+            Name: "Table"
+            Columns { Name: "extra" Type: "Int64" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto table = DescribePath(runtime, "/MyRoot/Table").GetPathDescription().GetTable();
+        UNIT_ASSERT(FindColumn(table, "extra"));
+        {
+            const auto* column = FindColumn(table, "value1");
+            UNIT_ASSERT(column);
+            UNIT_ASSERT_VALUES_EQUAL(column->GetDefaultFromSequence(), "_serial_column_value1");
+        }
     }
 
 } // Y_UNIT_TEST_SUITE(TSequence)

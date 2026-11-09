@@ -106,10 +106,35 @@ ISubOperation::TPtr MaybeProvisionFulltextRowId(
     return nullptr;
 }
 
+static bool CheckColumnSequence(
+    const NKikimrSchemeOp::TIndexedTableCreationConfig& indexedTable,
+    const NKikimrSchemeOp::TSequenceDescription& sequence,
+    TString& errStr)
+{
+    const auto& name = sequence.GetName();
+
+    for (const auto& column : indexedTable.GetTableDescription().GetColumns()) {
+        if (column.GetDefaultFromSequence() == name) {
+            return true;
+        }
+    }
+
+    errStr = TStringBuilder() << "Cannot create sequence '" << name << "' which is not used by any column";
+    return false;
+}
+
 TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTransaction& tx, TOperationContext& context) {
     Y_ABORT_UNLESS(tx.GetOperationType() == NKikimrSchemeOp::EOperationType::ESchemeOpCreateIndexedTable);
 
     auto indexedTable = tx.GetCreateIndexedTable();
+
+    // All sequences are always created only with their paired columns.
+    for (const auto& sequence : indexedTable.GetSequenceDescription()) {
+        TString errStr;
+        if (!CheckColumnSequence(indexedTable, sequence, errStr)) {
+            return {CreateReject(nextId, NKikimrScheme::EStatus::StatusInvalidParameter, errStr)};
+        }
+    }
 
     // __ydb_row_id auto-provisioning. A fulltext/JSON index over a table whose PK is not a single
     // integer needs a synthetic Uint64 doc_id; mirror the build-index path (ClassifyFulltextRowId) by
