@@ -75,6 +75,7 @@ TCommandIndexAdd::TCommandIndexAdd()
 {
     AddCommand(std::make_unique<TCommandIndexAddGlobalSync>());
     AddCommand(std::make_unique<TCommandIndexAddGlobalAsync>());
+    AddCommand(std::make_unique<TCommandIndexAddGlobalUnique>());
     AddCommand(std::make_unique<TCommandIndexAddGlobalJson>());
 }
 
@@ -1347,6 +1348,10 @@ TCommandIndexAddGlobalAsync::TCommandIndexAddGlobalAsync()
 
 TCommandIndexAddGlobalJson::TCommandIndexAddGlobalJson()
     : TCommandIndexAddGlobal(NTable::EIndexType::GlobalJson, "global-json", {}, "Add global JSON index. The command returns operation")
+{}
+
+TCommandIndexAddGlobalUnique::TCommandIndexAddGlobalUnique()
+    : TCommandIndexAddGlobal(NTable::EIndexType::GlobalUnique, "global-unique", {}, "Add global unique index. The command returns operation")
 {}
 
 TCommandIndexDrop::TCommandIndexDrop()

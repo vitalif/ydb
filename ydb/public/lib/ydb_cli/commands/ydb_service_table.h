@@ -208,6 +208,11 @@ public:
     TCommandIndexAddGlobalJson();
 };
 
+class TCommandIndexAddGlobalUnique : public TCommandIndexAddGlobal {
+public:
+    TCommandIndexAddGlobalUnique();
+};
+
 class TCommandIndexDrop : public TYdbCommand, public TCommandWithPath {
 public:
     TCommandIndexDrop();
