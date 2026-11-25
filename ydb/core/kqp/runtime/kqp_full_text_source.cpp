@@ -28,8 +28,10 @@
  * === Tables involved (relevance index) ===
  *
  *  - Main table: the user's original table (fetches full rows for matched doc_ids).
- *  - Posting table (indexImplTable): key=(token, doc_id), value=[freq].
- *      Stores the inverted index.  Read in Arrow FORMAT_ARROW batches.
+ *  - Posting table (indexImplTable): key=(prefix..., token, doc_id), value=[freq].
+ *      Stores the inverted index.  Read in Arrow FORMAT_ARROW batches.  For a prefixed
+ *      index every query prefix bucket is read in turn and the token streams advance
+ *      prefix-major, so the merge compares (prefix, doc_id) keys.
  *  - Docs table (indexImplDocsTable): key=(doc_id), value=(doc_length).
  *      Provides per-document lengths for BM25 normalization.
  *  - Stats table (indexImplStatsTable): key=(partition_id),
@@ -606,6 +608,9 @@ template <typename TDocId>
 class TDocIdHeapEntry {
 public:
     size_t WordIndex;
+    // Prefix bucket of the document. All streams advance prefix-major, so prefixes are
+    // compared first; doc ids are only comparable within one bucket.
+    ui32 Prefix = 0;
     TDocId DocId = 0;
 
     struct TCompare {
@@ -616,6 +621,9 @@ public:
         {}
 
         bool operator()(const TDocIdHeapEntry& key1, const TDocIdHeapEntry& key2) const {
+            if (key1.Prefix != key2.Prefix) {
+                return key1.Prefix > key2.Prefix;
+            }
             return key1.DocId > key2.DocId;
         }
     };
@@ -628,12 +636,13 @@ public:
         {}
 
         bool operator()(const TDocIdHeapEntry& key1, const TDocIdHeapEntry& key2) const {
-            return key1.DocId == key2.DocId;
+            return key1.Prefix == key2.Prefix && key1.DocId == key2.DocId;
         }
     };
 
-    explicit TDocIdHeapEntry(size_t wordIndex, TDocId docId)
+    explicit TDocIdHeapEntry(size_t wordIndex, ui32 prefix, TDocId docId)
         : WordIndex(wordIndex)
+        , Prefix(prefix)
         , DocId(docId)
     {}
 };
@@ -641,10 +650,10 @@ public:
 /**
  * TIndexTableImplReader -- reader for the posting (index impl) table.
  *
- * The posting table has key = (token, doc_id) and an optional freq column
+ * The posting table has key = (prefix..., token, doc_id) and an optional freq column
  * (present for relevance indexes).  This reader is configured from settings
- * to request only doc_id (and optionally freq) columns, skipping the token
- * column since it is already known from the query.  Arrow batch format is
+ * to request only doc_id (and optionally freq) columns, skipping the token and prefix
+ * columns since they are already known from the query.  Arrow batch format is
  * used for efficient columnar transfer of Uint64 doc_ids.
  */
 class TIndexTableImplReader : public TTableReader<TIndexTableImplReader> {
@@ -666,20 +675,28 @@ public:
         , IsCompact(isCompact)
     {}
 
-    // Prefix values are a per-query binding, not table-reader state: they are owned by the source
-    // and threaded into the per-token reads. This parses them once from the settings.
-    // Each value was serialized as a single-cell TSerializedCellVec.
-    static TOwnedCellVec ParsePrefixCells(const NKikimrKqp::TKqpFullTextSourceSettings* settings) {
-        TVector<TCell> prefixCells;
-        TVector<TCell> cells;
-        for (const auto& prefixColumn : settings->GetQuerySettings().GetPrefixColumns()) {
-            // The parsed cell points into the proto string, which is alive here;
-            // TOwnedCellVec below copies the cell data into owned storage.
-            YQL_ENSURE(TSerializedCellVec::TryParseCells(prefixColumn.GetValue(), cells));
-            YQL_ENSURE(cells.size() == 1);
-            prefixCells.push_back(cells[0]);
+    // Prefix values are per-query bindings, not table-reader state: they are owned by the source
+    // and threaded into the per-token reads. PrefixRows holds complete key rows in query order;
+    // a non-prefixed index yields exactly one empty prefix so downstream code stays uniform.
+    static TVector<TOwnedCellVec> ParsePrefixes(const NKikimrKqp::TKqpFullTextSourceSettings* settings) {
+        const ui32 width = settings->GetQuerySettings().PrefixColumnsSize();
+        if (width == 0) {
+            return {TOwnedCellVec{}};
         }
-        return TOwnedCellVec(prefixCells);
+
+        // Deduplicate while preserving the query order: it defines the per-token read order.
+        TVector<TOwnedCellVec> result;
+        result.reserve(settings->GetQuerySettings().PrefixRowsSize());
+        THashSet<TString> seen;
+        for (const auto& serialized : settings->GetQuerySettings().GetPrefixRows()) {
+            TVector<TCell> cells; // points into the proto string, which is alive here
+            YQL_ENSURE(TSerializedCellVec::TryParseCells(serialized, cells));
+            YQL_ENSURE(cells.size() == width, "Prefix row size does not match the prefix column count");
+            if (seen.insert(TSerializedCellVec::Serialize(cells)).second) {
+                result.emplace_back(cells); // copies the cell data into owned storage
+            }
+        }
+        return result;
     }
 
     static TIntrusivePtr<TIndexTableImplReader> FromSettings(
@@ -703,7 +720,7 @@ public:
         // and must be excluded from the requested (doc-id) result columns, like the token column.
         THashSet<TString> prefixColumnNames;
         for (const auto& prefixColumn : settings->GetQuerySettings().GetPrefixColumns()) {
-            prefixColumnNames.insert(prefixColumn.GetColumn().GetName());
+            prefixColumnNames.insert(prefixColumn.GetName());
         }
 
         TVector<NScheme::TTypeInfo> keyColumnTypes;
@@ -724,7 +741,7 @@ public:
 
         if (isCompact) {
             // Compact posting key is [prefix..., __ydb_token, __ydb_max_id, __ydb_generation].
-            const int numPrefix = static_cast<int>(prefixColumnNames.size());
+            const int numPrefix = static_cast<int>(settings->GetQuerySettings().PrefixColumnsSize());
             YQL_ENSURE(keyColumns.size() == numPrefix + 3);
             YQL_ENSURE(keyColumns[numPrefix].GetName() == TokenColumn);
             YQL_ENSURE(keyColumns[numPrefix + 1].GetName() == GenColumn);
@@ -792,17 +809,27 @@ protected:
 public:
     virtual ~TTokenStream() = default;
     virtual bool IsEof() = 0;
-    void SetReadFinished() {
-        ReadFinished = true;
-    }
-    virtual TVector<TCell> GetResumeKey() const = 0;
+    // Prefix-aware entry points. A leaf stream serves a single prefix (index 0); a sequential
+    // wrapper serves the prefix buckets one at a time, in query order.
+    virtual TVector<TCell> GetResumeKey(ui32 prefixIndex) const = 0;
+    virtual ui32 GetPrefixUnprocessedDocumentCount(ui32 prefixIndex) const = 0;
     virtual std::pair<ui64, ui64> GetStats() const = 0;
     virtual ui32 GetUnprocessedDocumentCount() const = 0;
-    virtual void AddResult(std::unique_ptr<TEvDataShard::TEvReadResult> result) = 0;
+    virtual void AddResult(ui32 prefixIndex, std::unique_ptr<TEvDataShard::TEvReadResult> result) = 0;
+    virtual void FinishPrefix(ui32 prefixIndex) = 0;
     virtual bool MoveToNext() = 0;
     virtual ui32 GetLeastDocFrequency() const = 0;
     virtual TDocId GetLeastDocId() const = 0;
     virtual ui64 GetTotalFrequency() const = 0;
+
+    // Prefix of the document currently at the stream head. Streams advance prefix-major:
+    // (prefix, doc id) is the merge key.
+    virtual ui32 GetLeastPrefix() const { return 0; }
+    // The current prefix is fully read and drained, and another prefix follows.
+    virtual bool CanAdvancePrefix() { return false; }
+    virtual void AdvancePrefix() { Y_ABORT("Token stream does not iterate prefixes"); }
+    // Drops all state of the current prefix before reusing the stream for the next one.
+    virtual void Reset() { Y_ABORT("Token stream does not iterate prefixes"); }
 };
 
 /**
@@ -843,8 +870,14 @@ public:
         return UnprocessedDocumentCount == 0 && this->ReadFinished;
     }
 
-    TVector<TCell> GetResumeKey() const override {
+    TVector<TCell> GetResumeKey(ui32 prefixIndex) const override {
+        YQL_ENSURE(prefixIndex == 0, "Arrow token stream serves a single prefix");
         return {TCell::Make(MaxKey)};
+    }
+
+    ui32 GetPrefixUnprocessedDocumentCount(ui32 prefixIndex) const override {
+        YQL_ENSURE(prefixIndex == 0, "Arrow token stream serves a single prefix");
+        return UnprocessedDocumentCount;
     }
 
     std::pair<ui64, ui64> GetStats() const override {
@@ -855,7 +888,8 @@ public:
         return UnprocessedDocumentCount;
     }
 
-    void AddResult(std::unique_ptr<TEvDataShard::TEvReadResult> result) override {
+    void AddResult(ui32 prefixIndex, std::unique_ptr<TEvDataShard::TEvReadResult> result) override {
+        YQL_ENSURE(prefixIndex == 0, "Arrow token stream serves a single prefix");
         if (result->GetRowsCount() == 0) {
             return;
         }
@@ -880,6 +914,26 @@ public:
         }
         PendingDocumentIds.emplace_back(std::move(docIds));
         UnprocessedDocumentCount += result->GetRowsCount();
+    }
+
+    void FinishPrefix(ui32 prefixIndex) override {
+        YQL_ENSURE(prefixIndex == 0, "Arrow token stream serves a single prefix");
+        this->ReadFinished = true;
+    }
+
+    void Reset() override {
+        YQL_ENSURE(UnprocessedDocumentCount == 0 && this->ReadFinished,
+            "Arrow token stream can only be reset after the prefix is drained");
+        PendingDocumentIds.clear();
+        PendingDocumentFrequencies.clear();
+        UnprocessedDocumentPos = 0;
+        UnprocessedDocumentCount = 0;
+        Bytes = 0;
+        Rows = 0;
+        TotalFreq = 0;
+        MaxKey = std::numeric_limits<TDocId>::min();
+        MaxKeySet = false;
+        this->ReadFinished = false;
     }
 
     bool MoveToNext() override {
@@ -1026,8 +1080,14 @@ public:
         return !Started && this->ReadFinished;
     }
 
-    TVector<TCell> GetResumeKey() const override {
+    TVector<TCell> GetResumeKey(ui32 prefixIndex) const override {
+        YQL_ENSURE(prefixIndex == 0, "Compact token stream serves a single prefix");
         return {TCell::Make(ResumeGen), TCell::Make(ResumeMaxId)};
+    }
+
+    ui32 GetPrefixUnprocessedDocumentCount(ui32 prefixIndex) const override {
+        YQL_ENSURE(prefixIndex == 0, "Compact token stream serves a single prefix");
+        return Started ? 1 : 0;
     }
 
     std::pair<ui64, ui64> GetStats() const override {
@@ -1038,7 +1098,8 @@ public:
         return Started ? 1 : 0; // absolute number seems to be not required
     }
 
-    void AddResult(std::unique_ptr<TEvDataShard::TEvReadResult> result) override {
+    void AddResult(ui32 prefixIndex, std::unique_ptr<TEvDataShard::TEvReadResult> result) override {
+        YQL_ENSURE(prefixIndex == 0, "Compact token stream serves a single prefix");
         if (result->GetRowsCount() == 0) {
             return;
         }
@@ -1055,6 +1116,33 @@ public:
         ResumeMaxId = lastRow[1].AsValue<TDocId>();
         Results.push_back(std::move(result));
         StartReader();
+    }
+
+    void FinishPrefix(ui32 prefixIndex) override {
+        YQL_ENSURE(prefixIndex == 0, "Compact token stream serves a single prefix");
+        this->ReadFinished = true;
+    }
+
+    void Reset() override {
+        YQL_ENSURE(!Started && this->ReadFinished,
+            "Compact token stream can only be reset after the prefix is drained");
+        // Segments reference the result buffers, so the reader must be cleared first.
+        Reader.Reset(WithFreq, std::is_signed<TDocId>::value);
+        Results.clear();
+        DeltaResults.clear();
+        ResultIdx = 0;
+        RowIdx = 0;
+        DeltaResultIdx = 0;
+        DeltaRowIdx = 0;
+        HasDeltas = false;
+        TotalFreq = 0;
+        CurDocId = 0;
+        CurFreq = 0;
+        Bytes = 0;
+        Rows = 0;
+        ResumeGen = 0;
+        ResumeMaxId = 0;
+        this->ReadFinished = false;
     }
 
     bool MoveToNext() override {
@@ -1083,99 +1171,207 @@ public:
 };
 
 /**
+ * TSequentialPrefixTokenStream -- one token's posting lists over several prefix
+ * buckets (SQL IN over the prefix columns), consumed one bucket at a time.
+ *
+ * Buckets are read in the order the query listed them, and the current bucket is
+ * fully drained before the next one starts. The stream therefore yields documents
+ * ordered by (prefix, doc id). Document ids are globally unique, so this is still
+ * a valid total order for the merge (just not a doc-id order): all token streams
+ * agree on it, and merging compares the composite key.
+ *
+ * The prefix component of that key is produced by the stream itself (GetLeastPrefix),
+ * never by the merge: today it is the ordinal of the current IN row, and a range read
+ * will derive the same sequence from the read data instead of a precomputed list.
+ *
+ * One leaf stream is reused across buckets: AdvancePrefix() resets it once the
+ * current bucket is fully read and drained.
+ */
+template <typename TDocId>
+class TSequentialPrefixTokenStream : public TTokenStream<TDocId> {
+    std::unique_ptr<TTokenStream<TDocId>> Leaf;
+    ui32 PrefixCount;
+    ui32 CurrentPrefix = 0;
+    bool PrefixFinished = false;
+    ui64 CompletedFrequency = 0;
+    ui64 CompletedRows = 0;
+    ui64 CompletedBytes = 0;
+
+public:
+    TSequentialPrefixTokenStream(std::unique_ptr<TTokenStream<TDocId>> leaf, ui32 prefixCount)
+        : Leaf(std::move(leaf))
+        , PrefixCount(prefixCount)
+    {
+        YQL_ENSURE(PrefixCount > 1);
+    }
+
+    ui32 GetLeastPrefix() const override {
+        return CurrentPrefix;
+    }
+
+    bool IsEof() override {
+        return CurrentPrefix + 1 >= PrefixCount && PrefixFinished && Leaf->IsEof();
+    }
+
+    TVector<TCell> GetResumeKey(ui32 prefixIndex) const override {
+        YQL_ENSURE(prefixIndex == CurrentPrefix, "Resume key requested for a non-current prefix");
+        return Leaf->GetResumeKey(0);
+    }
+
+    ui32 GetPrefixUnprocessedDocumentCount(ui32 prefixIndex) const override {
+        YQL_ENSURE(prefixIndex == CurrentPrefix, "Unprocessed count requested for a non-current prefix");
+        return Leaf->GetPrefixUnprocessedDocumentCount(0);
+    }
+
+    std::pair<ui64, ui64> GetStats() const override {
+        auto stats = Leaf->GetStats();
+        return {CompletedRows + stats.first, CompletedBytes + stats.second};
+    }
+
+    ui32 GetUnprocessedDocumentCount() const override {
+        return Leaf->GetUnprocessedDocumentCount();
+    }
+
+    void AddResult(ui32 prefixIndex, std::unique_ptr<TEvDataShard::TEvReadResult> result) override {
+        YQL_ENSURE(prefixIndex == CurrentPrefix, "Read result for a non-current prefix");
+        Leaf->AddResult(0, std::move(result));
+    }
+
+    void FinishPrefix(ui32 prefixIndex) override {
+        YQL_ENSURE(prefixIndex == CurrentPrefix, "Finish for a non-current prefix");
+        PrefixFinished = true;
+        Leaf->FinishPrefix(0);
+    }
+
+    bool CanAdvancePrefix() override {
+        return CurrentPrefix + 1 < PrefixCount && PrefixFinished && Leaf->IsEof();
+    }
+
+    void AdvancePrefix() override {
+        YQL_ENSURE(CanAdvancePrefix(), "Current prefix is not finished yet");
+        CompletedFrequency += Leaf->GetTotalFrequency();
+        auto stats = Leaf->GetStats();
+        CompletedRows += stats.first;
+        CompletedBytes += stats.second;
+        Leaf->Reset();
+        PrefixFinished = false;
+        ++CurrentPrefix;
+    }
+
+    bool MoveToNext() override {
+        return Leaf->MoveToNext();
+    }
+
+    ui32 GetLeastDocFrequency() const override {
+        return Leaf->GetLeastDocFrequency();
+    }
+
+    TDocId GetLeastDocId() const override {
+        return Leaf->GetLeastDocId();
+    }
+
+    ui64 GetTotalFrequency() const override {
+        return CompletedFrequency + Leaf->GetTotalFrequency();
+    }
+};
+
+/**
  * TWordReadState -- per-query-token read state for the posting table.
  *
  * Each token extracted from the search query gets a TWordReadState that
  * manages its range reads against the posting table.  The posting table key
- * is (token, doc_id), so reading all documents for a token means scanning the
- * range [token, 0] .. [token, +inf).  Because the table is partitioned across
- * shards, BuildRangesToRead() splits this range using GetRangePartitioning()
- * into per-shard sub-ranges stored in RangesToRead.
+ * is [prefix..., token, doc_id...], so reading all documents for a token means
+ * scanning, for every selected prefix bucket, the range [prefix..., token, 0] ..
+ * [prefix..., token, +inf).  Because the table is partitioned across shards,
+ * BuildRangesToRead() splits each such range using GetRangePartitioning() into
+ * per-shard sub-ranges stored in the prefix bucket's RangesToRead.
  *
  * Key fields:
  *   - WordIndex: position of this token in the Words[] vector (also the stream
  *     index for the merge algorithm).
  *   - Word: the tokenized search term string.
- *   - StartReadKeyFrom: resume point after a completed shard read; set to
- *     maxDocId+1 so the next BuildRangesToRead() continues from where we left off.
+ *   - PrefixStates: one read state per prefix bucket (a single empty bucket for a
+ *     non-prefixed index); StartReadKeyFrom is the per-prefix resume point after
+ *     a completed shard read, so the next BuildRangesToRead() continues from there.
  *   - Frequency: total frequency from the read source (used for IDF and
  *     imbalance detection).
  */
 template <typename TDocId>
 class TWordReadState : public TSimpleRefCount<TWordReadState<TDocId>> {
 public:
+    // Per-prefix read state. Reads for one prefix are issued sequentially: both the
+    // compact segment reader and the arrow resume key rely on key order.
+    struct TPrefixReadState {
+        TOwnedCellVec Prefix;
+        std::deque<std::pair<ui64, TOwnedTableRange>> RangesToRead;
+        TVector<TCell> StartReadKeyFrom;
+        // at the start we begin with the inclusive boundary
+        bool StartReadKeyFromInclusive = true;
+        bool PendingRead = false;
+    };
+
     const ui64 WordIndex;
     TString Word;
-    bool PendingRead = false;
     TIntrusivePtr<TIndexTableImplReader> Reader;
-    std::deque<std::pair<ui64, TOwnedTableRange>> RangesToRead;
     ui32 Frequency = 0;
 
     TCell TokenCell;
-    // Leading prefix key cells of the posting table (a per-query binding owned by the source).
-    // Empty for a non-prefixed index. Prepended to every posting read key.
-    TConstArrayRef<TCell> Prefix;
-    TOwnedTableRange WordKeyCells;
+    // Leading prefix key cells of the posting table (per-query bindings owned by the source).
+    // A non-prefixed index has exactly one empty prefix, so the code path is uniform.
+    TVector<TPrefixReadState> PrefixStates;
     // Set from the `+term` query syntax: a required (Lucene MUST) term that every
     // matching document must contain.
     bool Required = false;
-    TVector<TCell> StartReadKeyFrom;
-    // at the start we begin with the inclusive boundary
-    bool StartReadKeyFromInclusive = true;
 
     using TPtr = TIntrusivePtr<TWordReadState<TDocId>>;
 
     explicit TWordReadState(ui64 wordIndex, const TString& word, const TIntrusivePtr<TIndexTableImplReader>& reader,
-        TConstArrayRef<TCell> prefix)
+        const TVector<TOwnedCellVec>& prefixes)
         : WordIndex(wordIndex)
         , Word(word)
         , Reader(reader)
         , TokenCell(Word.data(), Word.size())
-        , Prefix(prefix)
     {
-        BuildRangesToRead();
+        PrefixStates.reserve(prefixes.size());
+        for (const auto& prefix : prefixes) {
+            TPrefixReadState state;
+            state.Prefix = prefix;
+            PrefixStates.emplace_back(std::move(state));
+        }
+        for (ui32 i = 0; i < PrefixStates.size(); ++i) {
+            BuildRangesToRead(i);
+        }
     }
 
-    TOwnedTableRange GetWordKeyCells() const {
-        return WordKeyCells;
-    }
+    std::pair<ui64, std::unique_ptr<TEvDataShard::TEvRead>> ScheduleNextRead(ui64 readId, ui32 prefixIndex) {
+        auto& state = PrefixStates.at(prefixIndex);
+        if (state.RangesToRead.empty()) {
+            return std::make_pair(0, nullptr);
+        }
 
-    TTableRange GetPoint() const {
-        return TTableRange(WordKeyCells);
-    }
-
-    std::pair<ui64, std::unique_ptr<TEvDataShard::TEvRead>> BuildNextRangeToRead(ui64 readId) {
-        YQL_ENSURE(!RangesToRead.empty());
-        auto [shardId, range] = RangesToRead.front();
-        RangesToRead.pop_front();
+        auto [shardId, range] = state.RangesToRead.front();
+        state.RangesToRead.pop_front();
         return std::make_pair(shardId, Reader->GetReadRequest(readId, range));
     }
 
-    std::pair<ui64, std::unique_ptr<TEvDataShard::TEvRead>> ScheduleNextRead(ui64 readId) {
-        if (!RangesToRead.empty()) {
-            return BuildNextRangeToRead(readId);
-        }
+    void BuildRangesToRead(ui32 prefixIndex) {
+        auto& state = PrefixStates.at(prefixIndex);
+        state.RangesToRead.clear();
 
-        return std::make_pair(0, nullptr);
-    }
-
-    void BuildRangesToRead() {
-        RangesToRead.clear();
-
-        TVector<TCell> prefixed(Prefix.begin(), Prefix.end());
-        prefixed.push_back(TCell(Word.data(), Word.size()));
+        TVector<TCell> prefixed(state.Prefix.begin(), state.Prefix.end());
+        prefixed.push_back(TokenCell);
 
         // Resume process expects a single range, maybe split across shards
         TVector<TCell> fromCells = prefixed;
-        if (StartReadKeyFrom.size()) {
-            fromCells.insert(fromCells.end(), StartReadKeyFrom.begin(), StartReadKeyFrom.end());
+        if (state.StartReadKeyFrom.size()) {
+            fromCells.insert(fromCells.end(), state.StartReadKeyFrom.begin(), state.StartReadKeyFrom.end());
         }
         TVector<TCell> toCells = prefixed;
-        auto range = TTableRange(fromCells, StartReadKeyFromInclusive, toCells, false /*toInclusive*/);
+        auto range = TTableRange(fromCells, state.StartReadKeyFromInclusive, toCells, false /*toInclusive*/);
 
         auto rangePartition = Reader->GetRangePartitioning(range);
         for(const auto& [shardId, range] : rangePartition) {
-            RangesToRead.emplace_back(shardId, std::move(range));
+            state.RangesToRead.emplace_back(shardId, std::move(range));
         }
     }
 };
@@ -1224,21 +1420,57 @@ public:
     {
     }
 
-    virtual void AddResult(ui64 tokenIndex, std::unique_ptr<TEvDataShard::TEvReadResult> msg) = 0;
+    virtual void AddResult(ui64 tokenIndex, ui32 prefixIndex, std::unique_ptr<TEvDataShard::TEvReadResult> msg) = 0;
 
-    TVector<TCell> GetResumeKey(ui64 tokenIndex) {
+    TVector<TCell> GetResumeKey(ui64 tokenIndex, ui32 prefixIndex) {
         YQL_ENSURE(tokenIndex < Streams.size(), "Token index out of bounds");
         auto& stream = Streams[tokenIndex];
-        return stream->GetResumeKey();
+        return stream->GetResumeKey(prefixIndex);
     }
 
-    virtual void FinishTokenStream(ui64 tokenIndex) = 0;
+    virtual void FinishTokenStream(ui64 tokenIndex, ui32 prefixIndex) = 0;
 
     virtual bool Done() const = 0;
 
     bool NeedsInput(ui64 tokenIndex) const {
         YQL_ENSURE(tokenIndex < Streams.size(), "Token index out of bounds");
         return Streams[tokenIndex]->GetUnprocessedDocumentCount() == 0;
+    }
+
+    // Whether a single prefix sub-stream of a token has no buffered documents. Used to
+    // release the read quota of that prefix without waiting for the other prefixes.
+    bool NeedsPrefixInput(ui64 tokenIndex, ui32 prefixIndex) const {
+        YQL_ENSURE(tokenIndex < Streams.size(), "Token index out of bounds");
+        return Streams[tokenIndex]->GetPrefixUnprocessedDocumentCount(prefixIndex) == 0;
+    }
+
+    ui32 GetCurrentPrefix(ui64 tokenIndex) const {
+        YQL_ENSURE(tokenIndex < Streams.size(), "Token index out of bounds");
+        return Streams[tokenIndex]->GetLeastPrefix();
+    }
+
+    bool CanAdvancePrefix(ui64 tokenIndex) {
+        YQL_ENSURE(tokenIndex < Streams.size(), "Token index out of bounds");
+        return Streams[tokenIndex]->CanAdvancePrefix();
+    }
+
+    void AdvancePrefix(ui64 tokenIndex) {
+        YQL_ENSURE(tokenIndex < Streams.size(), "Token index out of bounds");
+        Streams[tokenIndex]->AdvancePrefix();
+    }
+
+    // Merge key: streams advance prefix-major, so a document is identified by
+    // (prefix bucket, doc id) even though doc ids are globally unique.
+    std::pair<ui32, TDocId> GetLeastKey(ui64 tokenIndex) const {
+        YQL_ENSURE(tokenIndex < Streams.size(), "Token index out of bounds");
+        return {Streams[tokenIndex]->GetLeastPrefix(), Streams[tokenIndex]->GetLeastDocId()};
+    }
+
+    static bool LessKey(const std::pair<ui32, TDocId>& left, const std::pair<ui32, TDocId>& right) {
+        if (left.first != right.first) {
+            return left.first < right.first;
+        }
+        return left.second < right.second;
     }
 
     std::pair<ui64, ui64> GetStats() const {
@@ -1309,7 +1541,7 @@ public:
     {
     }
 
-    void AddResult(ui64 tokenIndex, std::unique_ptr<TEvDataShard::TEvReadResult> msg) override {
+    void AddResult(ui64 tokenIndex, ui32 prefixIndex, std::unique_ptr<TEvDataShard::TEvReadResult> msg) override {
         if (msg->GetRowsCount() == 0) {
             return;
         }
@@ -1317,21 +1549,22 @@ public:
         YQL_ENSURE(tokenIndex < Streams.size(), "Token index out of bounds");
         auto& stream = Streams[tokenIndex];
         bool wasEmpty = stream->GetUnprocessedDocumentCount() == 0;
-        stream->AddResult(std::move(msg));
+        stream->AddResult(prefixIndex, std::move(msg));
         if (wasEmpty && stream->GetUnprocessedDocumentCount() > 0) {
             ReadyStreams.push_back(tokenIndex);
         }
     }
 
-    void FinishTokenStream(ui64 tokenIndex) override {
+    void FinishTokenStream(ui64 tokenIndex, ui32 prefixIndex) override {
         YQL_ENSURE(tokenIndex < Streams.size(), "Token index out of bounds");
         auto& stream = Streams[tokenIndex];
         bool wasEmpty = stream->GetUnprocessedDocumentCount() == 0;
-        stream->SetReadFinished();
+        stream->FinishPrefix(prefixIndex);
         if (stream->IsEof()) {
             FinishedTokens++;
-        } else if (wasEmpty) {
-            // Compact token may become non-empty after it's marked with ReadFinished
+        } else if (wasEmpty && stream->GetUnprocessedDocumentCount() > 0) {
+            // Compact tokens may become non-empty after they are marked with ReadFinished;
+            // a sequential prefix stream may also be ready with buffered data.
             ReadyStreams.push_back(tokenIndex);
         }
     }
@@ -1375,24 +1608,24 @@ public:
         MatchedTokens.clear();
     }
 
-    // Advance a single stream until its doc_id >= candidate.
-    // Returns: 0 = exact match, 1 = found larger doc_id (candidate updated),
+    // Advance a single stream until its (prefix, doc_id) key >= candidate.
+    // Returns: 0 = exact match, 1 = found larger key (candidate updated),
     //         -1 = stream needs more data.
-    int JumpToBest(TDocId& candidate) {
+    int JumpToBest(std::pair<ui32, TDocId>& candidate) {
         ui32 tokenIndex = ReadyStreams.front();
         ReadyStreams.pop_front();
 
         YQL_ENSURE(tokenIndex < Streams.size(), "Token index out of bounds");
         auto& stream = Streams[tokenIndex];
         do {
-            TDocId leastDocId = stream->GetLeastDocId();
-            if (leastDocId == candidate) {
+            auto leastKey = this->GetLeastKey(tokenIndex);
+            if (leastKey == candidate) {
                 MatchedTokens.push_back(tokenIndex);
                 return 0;
-            } else if (leastDocId > candidate) {
+            } else if (TBase::LessKey(candidate, leastKey)) {
                 AdvanceStreams();
                 MatchedTokens.push_back(tokenIndex);
-                candidate = std::move(leastDocId);
+                candidate = leastKey;
                 return 1;
             }
 
@@ -1421,7 +1654,7 @@ public:
             }
 
             YQL_ENSURE(MatchedTokens.back() < Streams.size(), "Matched token index out of bounds");
-            TDocId candidate = Streams[MatchedTokens.back()]->GetLeastDocId();
+            std::pair<ui32, TDocId> candidate = this->GetLeastKey(MatchedTokens.back());
 
             while (!ReadyStreams.empty()) {
                 int compareSign = JumpToBest(candidate);
@@ -1436,7 +1669,7 @@ public:
                 break;
             }
 
-            auto match = MakeIntrusive<TDocumentInfo<TDocId>>(candidate);
+            auto match = MakeIntrusive<TDocumentInfo<TDocId>>(candidate.second);
             if (WithFrequencies) {
                 match->TokenFrequencies.resize(TokenCount, 0);
                 for (ui32 tokenIndex : MatchedTokens) {
@@ -1539,7 +1772,7 @@ public:
         }
     }
 
-    void AddResult(ui64 tokenIndex, std::unique_ptr<TEvDataShard::TEvReadResult> msg) override {
+    void AddResult(ui64 tokenIndex, ui32 prefixIndex, std::unique_ptr<TEvDataShard::TEvReadResult> msg) override {
         if (msg->GetRowsCount() == 0) {
             return;
         }
@@ -1547,21 +1780,23 @@ public:
         YQL_ENSURE(tokenIndex < Streams.size(), "Token index out of bounds");
         auto& stream = Streams[tokenIndex];
         bool wasEmpty = stream->GetUnprocessedDocumentCount() == 0;
-        stream->AddResult(std::move(msg));
+        stream->AddResult(prefixIndex, std::move(msg));
         if (wasEmpty && stream->GetUnprocessedDocumentCount() > 0) {
-            MergeQueue.push(THeapEntry(tokenIndex, stream->GetLeastDocId()));
+            auto key = this->GetLeastKey(tokenIndex);
+            MergeQueue.push(THeapEntry(tokenIndex, key.first, key.second));
         }
     }
 
-    void FinishTokenStream(ui64 tokenIndex) override {
+    void FinishTokenStream(ui64 tokenIndex, ui32 prefixIndex) override {
         YQL_ENSURE(tokenIndex < Streams.size(), "Token index out of bounds");
         auto& stream = Streams[tokenIndex];
         bool wasEmpty = stream->GetUnprocessedDocumentCount() == 0;
-        stream->SetReadFinished();
+        stream->FinishPrefix(prefixIndex);
         if (stream->IsEof()) {
             FinishedTokens++;
         } else if (wasEmpty && stream->GetUnprocessedDocumentCount() > 0) {
-            MergeQueue.push(THeapEntry(tokenIndex, stream->GetLeastDocId()));
+            auto key = this->GetLeastKey(tokenIndex);
+            MergeQueue.push(THeapEntry(tokenIndex, key.first, key.second));
         }
     }
 
@@ -1603,7 +1838,8 @@ public:
                 YQL_ENSURE(tokenIndex < Streams.size(), "Token index out of bounds");
                 auto& token = Streams[tokenIndex];
                 if (bool hasMore = token->MoveToNext(); hasMore) {
-                    MergeQueue.push(THeapEntry(tokenIndex, token->GetLeastDocId()));
+                    auto key = this->GetLeastKey(tokenIndex);
+                    MergeQueue.push(THeapEntry(tokenIndex, key.first, key.second));
                 }
 
                 if (token->IsEof()) {
@@ -1731,7 +1967,8 @@ public:
  */
 class TStatsTableReader : public TTableReader<TStatsTableReader> {
     NKqpProto::EKqpFullTextIndexType IndexType;
-    TConstArrayRef<TCell> PrefixCells;
+    // One stats row exists per prefix bucket; the source sums them into corpus-wide totals.
+    TVector<TOwnedCellVec> Prefixes;
 public:
     TStatsTableReader(const NKqpProto::EKqpFullTextIndexType& indexType,
         const TIntrusivePtr<TKqpCounters>& counters,
@@ -1744,10 +1981,10 @@ public:
         const TVector<NScheme::TTypeInfo>& keyColumnTypes,
         const TVector<NScheme::TTypeInfo>& resultColumnTypes,
         const TVector<i32>& resultColumnIds,
-        TConstArrayRef<TCell> prefixCells)
+        TVector<TOwnedCellVec> prefixes)
         : TTableReader(counters, tableId, tablePath, snapshot, logPrefix, database, poolId, keyColumnTypes, resultColumnTypes, resultColumnIds)
         , IndexType(indexType)
-        , PrefixCells(prefixCells)
+        , Prefixes(std::move(prefixes))
     {}
 
     static TIntrusivePtr<TStatsTableReader> FromSettings(
@@ -1756,7 +1993,7 @@ public:
         const TString& logPrefix,
         const NKikimrKqp::TKqpFullTextSourceSettings* settings,
         bool withRelevance,
-        TConstArrayRef<TCell> prefixCells)
+        TVector<TOwnedCellVec> prefixes)
     {
         if (!withRelevance) {
             return nullptr;
@@ -1811,7 +2048,7 @@ public:
             settings->GetIndexType(), counters,
             FromProto(info.GetTable()), info.GetTable().GetPath(), snapshot, logPrefix,
                 settings->GetDatabase(), settings->GetPoolId(),
-                keyColumnTypes, resultKeyColumnTypes, resultKeyColumnIds, prefixCells);
+                keyColumnTypes, resultKeyColumnTypes, resultKeyColumnIds, std::move(prefixes));
     }
 
     ui64 GetDocCount(const TConstArrayRef<TCell>& row) const {
@@ -1824,10 +2061,12 @@ public:
         }
     }
 
-    std::pair<ui64, std::unique_ptr<TEvDataShard::TEvRead>> GetTotalStatsRequest(ui64 readId) {
+    std::pair<ui64, std::unique_ptr<TEvDataShard::TEvRead>> GetTotalStatsRequest(ui64 readId, ui32 prefixIndex) {
         TVector<TCell> zero = {TCell::Make<ui32>(0)};
-        TTableRange rng = PrefixCells.size()
-            ? TTableRange(PrefixCells, true, PrefixCells, true)
+        YQL_ENSURE(prefixIndex < Prefixes.size(), "Stats prefix index out of bounds");
+        const auto& prefix = Prefixes[prefixIndex];
+        TTableRange rng = prefix.size()
+            ? TTableRange(prefix, true, prefix, true)
             : TTableRange(zero, true, zero, true);
         auto partitioning = GetRangePartitioning(rng);
         YQL_ENSURE(partitioning.size() == 1);
@@ -1863,6 +2102,7 @@ struct TReadInfo {
     ui64 ReadKind;
     ui64 Cookie;
     ui64 ShardId;
+    ui32 PrefixIndex = 0; // prefix bucket for word/stats reads
     ui64 LastSeqNo = 0;  // Last received sequence number (for flow control)
     ui32 MaxRows = 0;    // Quota to restore on ack; 0 = use default
     ui32 MaxBytes = 0;   // Quota to restore on ack; 0 = use default
@@ -2567,9 +2807,13 @@ private:
     ui64 DocCount = 0;
     ui64 SumDocLength = 0;
 
-    // Leading prefix key values of the posting table (a per-query binding; empty for a non-prefixed
-    // index). Owned here for the source's lifetime and referenced by each per-token read.
-    TOwnedCellVec PrefixCells;
+    // Leading prefix key values of the posting table (per-query bindings; a non-prefixed index
+    // has a single empty prefix). One entry per IN row, in query order; owned here for the
+    // source's lifetime and copied into each per-token read state.
+    TVector<TOwnedCellVec> Prefixes;
+
+    // Per-prefix stats rows (DocCount, SumDocLength), summed into corpus-wide totals.
+    TVector<std::pair<ui64, ui64>> PrefixStats;
 
     // Table readers -- one per involved table.  Null readers indicate that the
     // table is not needed (e.g., docs/stats are null for plain indexes).
@@ -2621,6 +2865,11 @@ private:
     // empty result; other full-text sources report a BAD_REQUEST error.
     bool ExtractAndTokenizeExpression() {
         YQL_ENSURE(Settings->GetQuerySettings().GetColumns().size() == 1);
+        if (Prefixes.empty()) {
+            // An empty IN list on a prefix column makes the read match nothing.
+            NotifyCA();
+            return false;
+        }
         const bool isJsonIndex = Settings->GetIndexType() == NKqpProto::EKqpFullTextIndexType::EKqpFullTextJson
             || Settings->GetIndexType() == NKqpProto::EKqpFullTextIndexType::EKqpFullTextJsonCompact;
         bool isNgram = false;
@@ -2630,7 +2879,7 @@ private:
         if (isJsonIndex) {
             size_t wordIndex = 0;
             for (const TString& token : Settings->GetQuerySettings().GetTokens()) {
-                Words.emplace_back(MakeIntrusive<TWordState>(wordIndex++, token, IndexTableReader, PrefixCells));
+                Words.emplace_back(MakeIntrusive<TWordState>(wordIndex++, token, IndexTableReader, Prefixes));
             }
         } else {
             THashMap<TString, size_t> wordIndices;
@@ -2638,7 +2887,7 @@ private:
                 auto [it, inserted] = wordIndices.try_emplace(token, Words.size());
                 const size_t index = it->second;
                 if (inserted) {
-                    Words.emplace_back(MakeIntrusive<TWordState>(index, token, IndexTableReader, PrefixCells));
+                    Words.emplace_back(MakeIntrusive<TWordState>(index, token, IndexTableReader, Prefixes));
                 }
                 Words[index]->Required |= required;
                 return index;
@@ -2738,12 +2987,13 @@ private:
         if (needsMore) {
             // Replenish only exhausted token streams while the consumer has capacity.
             for (const auto& [readId, readInfo] : ReadsState.GetReads()) {
-                if (readInfo.ReadKind == EReadKind_Word && readInfo.PendingAck && MergeAlgo->NeedsInput(readInfo.Cookie)) {
+                if (readInfo.ReadKind == EReadKind_Word && readInfo.PendingAck &&
+                    MergeAlgo->NeedsPrefixInput(readInfo.Cookie, readInfo.PrefixIndex)) {
                     ReadsState.AckRead(readId);
                 }
             }
             for (const auto& word : Words) {
-                if (!word->PendingRead && !word->RangesToRead.empty() && MergeAlgo->NeedsInput(word->WordIndex)) {
+                if (MergeAlgo->NeedsInput(word->WordIndex)) {
                     ContinueWordRead(word);
                 }
             }
@@ -2897,30 +3147,69 @@ private:
     }
 
     bool ContinueWordRead(TWordStatePtr word) {
-        ui64 readId = ReadsState.GetNextReadId();
-        auto [shardId, ev] = word->ScheduleNextRead(readId);
-        if (ev) {
-            word->PendingRead = true;
-            ReadsState.SendEvRead(shardId, ev, TReadInfo{EReadKind_Word, word->WordIndex, shardId});
-            return true;
-        }
+        const ui64 tokenIndex = word->WordIndex;
+        for (;;) {
+            const ui32 prefixIndex = MergeAlgo->GetCurrentPrefix(tokenIndex);
+            YQL_ENSURE(prefixIndex < word->PrefixStates.size(), "Prefix index out of bounds");
+            auto& prefixState = word->PrefixStates[prefixIndex];
 
-        return false;
+            if (prefixState.PendingRead || !prefixState.RangesToRead.empty()) {
+                if (prefixState.PendingRead) {
+                    // The next range must not start before the current one is finished: reads
+                    // of one bucket have to arrive in key order.
+                    return false;
+                }
+
+                ui64 readId = ReadsState.GetNextReadId();
+                auto [shardId, ev] = word->ScheduleNextRead(readId, prefixIndex);
+                if (!ev) {
+                    return false;
+                }
+                prefixState.PendingRead = true;
+                ReadsState.SendEvRead(shardId, ev, TReadInfo{
+                    .ReadKind = EReadKind_Word,
+                    .Cookie = tokenIndex,
+                    .ShardId = shardId,
+                    .PrefixIndex = prefixIndex});
+                return true;
+            }
+
+            // The current bucket has no ranges left. Advance only when the merge has drained it,
+            // so the stream stays ordered by (prefix, doc id).
+            if (!MergeAlgo->CanAdvancePrefix(tokenIndex)) {
+                return false;
+            }
+            MergeAlgo->AdvancePrefix(tokenIndex);
+        }
     }
 
     std::unique_ptr<TTokenStream<TDocId>> MakeStream() {
-        if (Settings->GetIndexType() == NKqpProto::EKqpFullTextIndexType::EKqpFullTextCompact ||
+        const bool isCompact = Settings->GetIndexType() == NKqpProto::EKqpFullTextIndexType::EKqpFullTextCompact ||
             Settings->GetIndexType() == NKqpProto::EKqpFullTextIndexType::EKqpFullTextCompactRelevance ||
-            Settings->GetIndexType() == NKqpProto::EKqpFullTextIndexType::EKqpFullTextJsonCompact) {
-            bool withFreq = Settings->GetIndexType() == NKqpProto::EKqpFullTextIndexType::EKqpFullTextCompactRelevance;
-            return std::make_unique<TCompactTokenStream<TDocId>>(withFreq);
-        } else {
+            Settings->GetIndexType() == NKqpProto::EKqpFullTextIndexType::EKqpFullTextJsonCompact;
+        const bool withFreq = Settings->GetIndexType() == NKqpProto::EKqpFullTextIndexType::EKqpFullTextCompactRelevance;
+
+        auto makeLeaf = [&]() -> std::unique_ptr<TTokenStream<TDocId>> {
+            if (isCompact) {
+                return std::make_unique<TCompactTokenStream<TDocId>>(withFreq);
+            }
             return std::make_unique<TArrowTokenStream<TDocId>>();
+        };
+
+        if (Prefixes.size() == 1) {
+            return makeLeaf();
         }
+        // Prefix buckets are consumed one at a time in query order; one leaf stream is reused.
+        return std::make_unique<TSequentialPrefixTokenStream<TDocId>>(makeLeaf(), Prefixes.size());
     }
 
     // Configure the merge and start one posting stream per word in index order.
     void StartWordReads() {
+        if (Prefixes.empty()) {
+            // Defensive: an empty prefix set matches nothing (normally caught in tokenization).
+            NotifyCA();
+            return;
+        }
         TString explain;
         EDefaultOperator defaultOperator = DefaultOperatorFromString(Settings->GetDefaultOperator(), explain);
         if (!explain.empty()) {
@@ -3053,11 +3342,11 @@ public:
         , Snapshot(Settings->GetSnapshot().GetStep(), Settings->GetSnapshot().GetTxId())
         , SchemeCacheRequestTimeout(SCHEME_CACHE_REQUEST_TIMEOUT)
         , PipeCacheId(NKikimr::MakePipePerNodeCacheID(false))
-        , PrefixCells(TIndexTableImplReader::ParsePrefixCells(Settings))
+        , Prefixes(TIndexTableImplReader::ParsePrefixes(Settings))
         , MainTableReader(TMainTableReader::FromSettings(Counters, Snapshot, LogPrefix, Settings))
         , IndexTableReader(TIndexTableImplReader::FromSettings(Counters, Snapshot, LogPrefix, Settings, MainTableReader->GetWithRelevance()))
         , DocsTableReader(TDocsTableReader::FromSettings(Counters, Snapshot, LogPrefix, Settings, MainTableReader->GetWithRelevance()))
-        , StatsTableReader(TStatsTableReader::FromSettings(Counters, Snapshot, LogPrefix, Settings, MainTableReader->GetWithRelevance(), PrefixCells))
+        , StatsTableReader(TStatsTableReader::FromSettings(Counters, Snapshot, LogPrefix, Settings, MainTableReader->GetWithRelevance(), Prefixes))
         , UniqueIndexReader(TUniqueIndexReader::FromSettings(Counters, Snapshot, LogPrefix, Settings))
         , UseRowIdAsDocId(UniqueIndexReader != nullptr)
         , ReadSpan(TWilsonKqp::ReadActor, NWilson::TTraceId(traceId), "Full-text search")
@@ -3066,6 +3355,8 @@ public:
     {
         Y_ABORT_UNLESS(Arena);
         Y_ABORT_UNLESS(Settings->GetArena() == Arena->Get());
+
+        PrefixStats.assign(Prefixes.size(), {ui64(0), ui64(0)});
 
         IngressStats.Level = statsLevel;
 
@@ -3273,18 +3564,20 @@ public:
         DoRetrySingleRead(ev->Get()->ReadId);
     }
 
-    void RetryWordRead(ui64 wordIndex, ui64 readId) {
+    void RetryWordRead(ui64 wordIndex, ui32 prefixIndex, ui64 readId) {
         YQL_ENSURE(wordIndex < Words.size(), "Word index out of bounds");
         auto& word = Words[wordIndex];
-        word->BuildRangesToRead();
+        YQL_ENSURE(prefixIndex < word->PrefixStates.size(), "Prefix index out of bounds");
+        YQL_ENSURE(prefixIndex == MergeAlgo->GetCurrentPrefix(wordIndex), "Retry for a non-current prefix");
+        word->BuildRangesToRead(prefixIndex);
         ReadsState.RemoveRead(readId);
-        word->PendingRead = false;
+        word->PrefixStates[prefixIndex].PendingRead = false;
         FetchNextMatches();
     }
 
-    void RetryTotalStatsRead(ui64 readId) {
+    void RetryTotalStatsRead(ui32 prefixIndex, ui64 readId) {
         ReadsState.RemoveRead(readId);
-        ReadTotalStats();
+        SendTotalStatsRead(prefixIndex);
     }
 
     // Re-issue a single read by its ReadId, dispatching to the appropriate
@@ -3307,10 +3600,10 @@ public:
                 DocsReadingQueue.Retry(MainTableReader.Get(), EReadKind_Document, readId);
                 break;
             case EReadKind_Word:
-                RetryWordRead(readInfo.Cookie, readId);
+                RetryWordRead(readInfo.Cookie, readInfo.PrefixIndex, readId);
                 break;
             case EReadKind_TotalStats:
-                RetryTotalStatsRead(readId);
+                RetryTotalStatsRead(readInfo.PrefixIndex, readId);
                 break;
             case EReadKind_RowIdResolve: {
                 // Re-issue the entire batch of docs being resolved on this read.
@@ -3443,10 +3736,25 @@ public:
         }
     }
 
-    void ReadTotalStats() {
+    void SendTotalStatsRead(ui32 prefixIndex) {
         ui64 readId = ReadsState.GetNextReadId();
-        auto [shardId, request] = StatsTableReader->GetTotalStatsRequest(readId);
-        ReadsState.SendEvRead(shardId, request, TReadInfo{.ReadKind = EReadKind_TotalStats, .Cookie = readId, .ShardId = shardId});
+        auto [shardId, request] = StatsTableReader->GetTotalStatsRequest(readId, prefixIndex);
+        ReadsState.SendEvRead(shardId, request, TReadInfo{
+            .ReadKind = EReadKind_TotalStats,
+            .Cookie = readId,
+            .ShardId = shardId,
+            .PrefixIndex = prefixIndex});
+    }
+
+    void ReadTotalStats() {
+        if (Prefixes.empty()) {
+            StartWordReads();
+            return;
+        }
+        // One point read per prefix bucket; the handler sums the rows into corpus-wide totals.
+        for (ui32 prefixIndex = 0; prefixIndex < Prefixes.size(); ++prefixIndex) {
+            SendTotalStatsRead(prefixIndex);
+        }
     }
 
     // Process main table read results: match each returned row to the
@@ -3625,19 +3933,30 @@ public:
         DocumentStatsResultArrow(msg, readId, finished);
     }
 
-    // Process stats table result: extract DocCount and SumDocLength.
+    // Process stats table result: extract DocCount and SumDocLength for one prefix bucket.
     // When all prerequisite reads (stats) are done, proceed to StartWordReads.
-    void HandleTotalStatsResult(TEvDataShard::TEvReadResult& msg) {
+    void HandleTotalStatsResult(TEvDataShard::TEvReadResult& msg, ui32 prefixIndex) {
         size_t rows = msg.GetRowsCount();
         size_t bytes = 0;
+        YQL_ENSURE(prefixIndex < PrefixStats.size(), "Stats prefix index out of bounds");
         for (size_t i = 0; i < msg.GetRowsCount(); ++i) {
             const auto& row = msg.GetCells(i);
             for(const auto& cell: row) {
                 bytes += cell.Size();
             }
 
-            DocCount = StatsTableReader->GetDocCount(row);
-            SumDocLength = StatsTableReader->GetSumDocLength(row);
+            // A prefix has a single stats row; re-reads (retries) overwrite instead of adding.
+            PrefixStats[prefixIndex] = {
+                StatsTableReader->GetDocCount(row),
+                StatsTableReader->GetSumDocLength(row)};
+        }
+
+        // Per-prefix corpora are disjoint; the union corpus is their sum.
+        DocCount = 0;
+        SumDocLength = 0;
+        for (const auto& [docCount, sumDocLength] : PrefixStats) {
+            DocCount += docCount;
+            SumDocLength += sumDocLength;
         }
 
         StatsTableReader->RecvStats(rows, bytes);
@@ -3651,21 +3970,24 @@ public:
     // Feeds data into MergeAlgo, updates the resume key (StartReadKeyFrom),
     // and marks EOF after the last shard partition. Further reads wait until
     // FetchNextMatches consumes the buffered documents.
-    void WordResult(std::unique_ptr<NKikimr::TEvDataShard::TEvReadResult> msg, ui64 wordIndex, bool finished) {
+    void WordResult(std::unique_ptr<NKikimr::TEvDataShard::TEvReadResult> msg, ui64 wordIndex, ui32 prefixIndex, bool finished) {
         YQL_ENSURE(wordIndex < Words.size());
         auto& incomingWordInfo = Words[wordIndex];
+        YQL_ENSURE(prefixIndex < incomingWordInfo->PrefixStates.size(), "Prefix index out of bounds");
+        YQL_ENSURE(prefixIndex == MergeAlgo->GetCurrentPrefix(wordIndex), "Read result for a non-current prefix");
+        auto& prefixState = incomingWordInfo->PrefixStates[prefixIndex];
 
         const bool hasRows = msg->GetRowsCount() > 0;
-        MergeAlgo->AddResult(wordIndex, std::move(msg));
+        MergeAlgo->AddResult(wordIndex, prefixIndex, std::move(msg));
         if (hasRows) {
-            incomingWordInfo->StartReadKeyFrom = MergeAlgo->GetResumeKey(wordIndex);
-            incomingWordInfo->StartReadKeyFromInclusive = false;
+            prefixState.StartReadKeyFrom = MergeAlgo->GetResumeKey(wordIndex, prefixIndex);
+            prefixState.StartReadKeyFromInclusive = false;
         }
 
         if (finished) {
-            incomingWordInfo->PendingRead = false;
-            if (incomingWordInfo->RangesToRead.empty()) {
-                MergeAlgo->FinishTokenStream(wordIndex);
+            prefixState.PendingRead = false;
+            if (prefixState.RangesToRead.empty()) {
+                MergeAlgo->FinishTokenStream(wordIndex, prefixIndex);
             }
         }
 
@@ -3869,6 +4191,7 @@ public:
         auto& msg = *ev->Get();
         ui64 cookie = readInfo.Cookie;
         auto readKind = readInfo.ReadKind;
+        const ui32 prefixIndex = readInfo.PrefixIndex;
         YQL_ENSURE(readInfo.LastSeqNo < record.GetSeqNo());
         readInfo.LastSeqNo = record.GetSeqNo();
 
@@ -3888,10 +4211,10 @@ public:
                 DocumentStatsResult(msg, readId, record.GetFinished());
                 break;
             case EReadKind_Word:
-                WordResult(std::unique_ptr<NKikimr::TEvDataShard::TEvReadResult>(ev->Release().Release()), cookie, record.GetFinished());
+                WordResult(std::unique_ptr<NKikimr::TEvDataShard::TEvReadResult>(ev->Release().Release()), cookie, prefixIndex, record.GetFinished());
                 break;
             case EReadKind_TotalStats:
-                HandleTotalStatsResult(msg);
+                HandleTotalStatsResult(msg, prefixIndex);
                 break;
             case EReadKind_RowIdResolve:
                 RowIdResolveResult(msg, readId, record.GetFinished());
@@ -3919,7 +4242,7 @@ static NScheme::TTypeId GetDocIdTypeId(const NKikimrKqp::TKqpFullTextSourceSetti
         settings->GetIndexType() == NKqpProto::EKqpFullTextIndexType::EKqpFullTextJsonCompact) {
         // Compact key is [prefix..., __ydb_token, __ydb_generation, __ydb_max_id]; the doc-id type
         // is that of __ydb_max_id, which sits right after the prefix columns and the token.
-        const int numPrefix = settings->GetQuerySettings().GetPrefixColumns().size();
+        const int numPrefix = static_cast<int>(settings->GetQuerySettings().PrefixColumnsSize());
         YQL_ENSURE(keyColumns.size() == numPrefix + 3);
         idx = numPrefix + 2; // __ydb_max_id (after __ydb_generation)
     }

@@ -6133,6 +6133,258 @@ Y_UNIT_TEST(SelectWithFulltextMatchPrefixedStructParameter) {
     CompareYson("[[[3u]]]", NYdb::FormatResultSetYson(result.GetResultSet(0)));
 }
 
+Y_UNIT_TEST_QUAD(SelectWithFulltextMatchPrefixedIn, Compact, KeyPart) {
+    auto kikimr = KikimrPrefix(Compact);
+    auto db = kikimr.GetQueryClient();
+
+    { // Create table with a prefixed fulltext index ON (UserId, Text)
+        TString query = Sprintf(R"sql(
+            CREATE TABLE `/Root/Docs` (
+                Key Uint64,
+                UserId Uint64,
+                Text Utf8,
+                PRIMARY KEY (%s),
+                INDEX fulltext_idx
+                    GLOBAL USING fulltext_plain
+                    ON (UserId, Text)
+                    WITH (tokenizer=standard, use_filter_lowercase=true)
+            );
+        )sql", KeyPart ? "UserId, Key" : "Key");
+        auto result = db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+    }
+
+    { // Documents are split between two users; "cats" appears in both buckets
+        TString query = R"sql(
+            UPSERT INTO `/Root/Docs` (Key, UserId, Text) VALUES
+                (1, 100, "cats love to play"),
+                (2, 100, "dogs love to run"),
+                (3, 200, "cats love milk"),
+                (4, 200, "birds love to fly")
+        )sql";
+        auto result = db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+    }
+
+    auto selectKeys = [&](const TString& query, const NYdb::TParams* params = nullptr) {
+        auto result = params
+            ? db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(), *params).ExtractValueSync()
+            : db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+        return NYdb::FormatResultSetYson(result.GetResultSet(0));
+    };
+
+    { // A literal IN list unions the posting lists of both prefix buckets
+        CompareYson("[[[1u]];[[2u]];[[3u]];[[4u]]]", selectKeys(R"sql(
+            SELECT Key FROM `/Root/Docs` VIEW `fulltext_idx`
+            WHERE UserId IN (100, 200) AND FulltextMatch(Text, "love") ORDER BY Key;
+        )sql"));
+        CompareYson("[[[1u]];[[3u]]]", selectKeys(R"sql(
+            SELECT Key FROM `/Root/Docs` VIEW `fulltext_idx`
+            WHERE UserId IN (100, 200) AND FulltextMatch(Text, "cats") ORDER BY Key;
+        )sql"));
+    }
+
+    { // A single-element IN degenerates to one bucket; a missing bucket contributes nothing
+        CompareYson("[[[3u]]]", selectKeys(R"sql(
+            SELECT Key FROM `/Root/Docs` VIEW `fulltext_idx`
+            WHERE UserId IN (200) AND FulltextMatch(Text, "cats") ORDER BY Key;
+        )sql"));
+        CompareYson("[]", selectKeys(R"sql(
+            SELECT Key FROM `/Root/Docs` VIEW `fulltext_idx`
+            WHERE UserId IN (300) AND FulltextMatch(Text, "cats") ORDER BY Key;
+        )sql"));
+    }
+
+    { // Duplicate IN values must not duplicate results
+        CompareYson("[[[1u]];[[3u]]]", selectKeys(R"sql(
+            SELECT Key FROM `/Root/Docs` VIEW `fulltext_idx`
+            WHERE UserId IN (200, 200, 100) AND FulltextMatch(Text, "cats") ORDER BY Key;
+        )sql"));
+    }
+
+    { // A list parameter is expanded at execution time
+        auto params = NYdb::TParamsBuilder()
+            .AddParam("$uids").BeginList()
+                .AddListItem().Uint64(100)
+                .AddListItem().Uint64(200)
+            .EndList().Build()
+            .Build();
+        CompareYson("[[[1u]];[[3u]]]", selectKeys(R"sql(
+            DECLARE $uids AS List<Uint64>;
+            SELECT Key FROM `/Root/Docs` VIEW `fulltext_idx`
+            WHERE UserId IN $uids AND FulltextMatch(Text, "cats") ORDER BY Key;
+        )sql", &params));
+    }
+
+    { // A list held in a struct parameter member is expanded as well
+        auto params = NYdb::TParamsBuilder()
+            .AddParam("$filter")
+                .BeginStruct()
+                    .AddMember("UserIds").BeginList()
+                        .AddListItem().Uint64(200)
+                    .EndList()
+                .EndStruct()
+            .Build()
+            .Build();
+        CompareYson("[[[3u]]]", selectKeys(R"sql(
+            DECLARE $filter AS Struct<UserIds: List<Uint64>>;
+            SELECT Key FROM `/Root/Docs` VIEW `fulltext_idx`
+            WHERE UserId IN $filter.UserIds AND FulltextMatch(Text, "cats") ORDER BY Key;
+        )sql", &params));
+    }
+}
+
+Y_UNIT_TEST(SelectWithFulltextRelevancePrefixedIn) {
+    auto kikimr = KikimrPrefix(true);
+    auto db = kikimr.GetQueryClient();
+
+    {
+        TString query = R"sql(
+            CREATE TABLE `/Root/Docs` (
+                Key Uint64,
+                UserId Uint64,
+                Text Utf8,
+                PRIMARY KEY (Key)
+            );
+        )sql";
+        auto result = db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+    }
+
+    {
+        TString query = R"sql(
+            UPSERT INTO `/Root/Docs` (Key, UserId, Text) VALUES
+                (1, 100, "cats love to play"),
+                (2, 100, "dogs love to run"),
+                (3, 200, "cats love milk"),
+                (4, 200, "birds love to fly")
+        )sql";
+        auto result = db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+    }
+
+    {
+        TString query = R"sql(
+            ALTER TABLE `/Root/Docs` ADD INDEX fulltext_idx
+                GLOBAL USING fulltext_relevance
+                ON (UserId, Text)
+                WITH (tokenizer=standard, use_filter_lowercase=true)
+        )sql";
+        auto result = db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+    }
+
+    { // Corpus statistics are summed over the selected prefixes, results come from both buckets
+        TString query = R"sql(
+            SELECT Key FROM `/Root/Docs` VIEW `fulltext_idx`
+            WHERE UserId IN (100, 200) AND FulltextScore(Text, "cats") > 0
+            ORDER BY Key;
+        )sql";
+        auto result = db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+        CompareYson("[[[1u]];[[3u]]]", NYdb::FormatResultSetYson(result.GetResultSet(0)));
+    }
+}
+
+Y_UNIT_TEST(SelectWithFulltextMatchMultiPrefixIn) {
+    auto kikimr = KikimrPrefix(false);
+    auto db = kikimr.GetQueryClient();
+
+    {
+        TString query = R"sql(
+            CREATE TABLE `/Root/Docs` (
+                Key Uint64,
+                Region Uint64,
+                UserId Uint64,
+                Text Utf8,
+                PRIMARY KEY (Key),
+                INDEX fulltext_idx
+                    GLOBAL USING fulltext_plain
+                    ON (Region, UserId, Text)
+                    WITH (tokenizer=standard, use_filter_lowercase=true)
+            );
+        )sql";
+        auto result = db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+    }
+
+    {
+        TString query = R"sql(
+            UPSERT INTO `/Root/Docs` (Key, Region, UserId, Text) VALUES
+                (1, 10, 100, "cats play"),
+                (2, 10, 200, "cats run"),
+                (3, 20, 100, "cats sleep"),
+                (4, 20, 200, "dogs run")
+        )sql";
+        auto result = db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+    }
+
+    auto selectKeys = [&](const TString& query, const NYdb::TParams* params = nullptr) {
+        auto result = params
+            ? db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(), *params).ExtractValueSync()
+            : db.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+        return NYdb::FormatResultSetYson(result.GetResultSet(0));
+    };
+
+    { // A tuple IN binds whole prefix rows, listed in index key order
+        CompareYson("[[[1u]]]", selectKeys(R"sql(
+            SELECT Key FROM `/Root/Docs` VIEW `fulltext_idx`
+            WHERE (Region, UserId) IN ((10, 100), (20, 200)) AND FulltextMatch(Text, "cats")
+            ORDER BY Key;
+        )sql"));
+        CompareYson("[[[2u]];[[3u]]]", selectKeys(R"sql(
+            SELECT Key FROM `/Root/Docs` VIEW `fulltext_idx`
+            WHERE (Region, UserId) IN ((10, 200), (20, 100)) AND FulltextMatch(Text, "cats")
+            ORDER BY Key;
+        )sql"));
+    }
+
+    { // A list of tuples passed as a parameter is expanded at execution time
+        auto params = NYdb::TParamsBuilder()
+            .AddParam("$pairs").BeginList()
+                .AddListItem().BeginTuple()
+                    .AddElement().Uint64(10)
+                    .AddElement().Uint64(200)
+                .EndTuple()
+                .AddListItem().BeginTuple()
+                    .AddElement().Uint64(20)
+                    .AddElement().Uint64(100)
+                .EndTuple()
+            .EndList().Build()
+            .Build();
+        CompareYson("[[[2u]];[[3u]]]", selectKeys(R"sql(
+            DECLARE $pairs AS List<Tuple<Uint64, Uint64>>;
+            SELECT Key FROM `/Root/Docs` VIEW `fulltext_idx`
+            WHERE (Region, UserId) IN $pairs AND FulltextMatch(Text, "cats")
+            ORDER BY Key;
+        )sql", &params));
+    }
+
+    { // A list of structs held in a struct parameter member is expanded as well
+        auto params = NYdb::TParamsBuilder()
+            .AddParam("$filter")
+                .BeginStruct()
+                    .AddMember("Pairs").BeginList()
+                        .AddListItem().BeginStruct()
+                            .AddMember("Region").Uint64(10)
+                            .AddMember("UserId").Uint64(100)
+                        .EndStruct()
+                    .EndList()
+                .EndStruct()
+            .Build()
+            .Build();
+        CompareYson("[[[1u]]]", selectKeys(R"sql(
+            DECLARE $filter AS Struct<Pairs: List<Struct<Region: Uint64, UserId: Uint64>>>;
+            SELECT Key FROM `/Root/Docs` VIEW `fulltext_idx`
+            WHERE (Region, UserId) IN $filter.Pairs AND FulltextMatch(Text, "cats")
+            ORDER BY Key;
+        )sql", &params));
+    }
+}
+
 Y_UNIT_TEST(CreatePrefixedFulltextIndexDisabled) {
     NKikimrConfig::TFeatureFlags featureFlags;
     featureFlags.SetEnableFulltextIndexPrefix(false);

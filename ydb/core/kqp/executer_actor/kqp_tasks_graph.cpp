@@ -2929,17 +2929,129 @@ void TKqpTasksGraph::BuildFullTextScanTasksFromSource(TStageInfo& stageInfo, TQu
         }
     }
 
-    // Resolve prefix column equality values (literal or $param) into serialized key cells.
-    for (const auto& prefixColumn : fullTextSource.GetQuerySettings().GetPrefixColumns()) {
-        auto value = ExtractPhyValue(
-            stageInfo, prefixColumn.GetValue(),
-            TxAlloc->HolderFactory, TxAlloc->TypeEnv, NUdf::TUnboxedValuePod());
-        auto* out = settings->MutableQuerySettings()->AddPrefixColumns();
-        out->MutableColumn()->CopyFrom(prefixColumn.GetColumn());
-        auto typeInfo = NScheme::TypeInfoFromProto(
-            prefixColumn.GetColumn().GetTypeId(), prefixColumn.GetColumn().GetTypeInfo());
-        TCell cell = NMiniKQL::MakeCell(typeInfo, value, TxAlloc->TypeEnv, /* copy */ true);
-        out->SetValue(TSerializedCellVec::Serialize(TConstArrayRef<TCell>(&cell, 1)));
+    // Resolve the prefix IN into serialized key-cell rows. PrefixValues is either a flat list of
+    // PrefixColumns.size() scalar values per row, or a single collection expression expanded here.
+    const auto& querySettings = fullTextSource.GetQuerySettings();
+    const ui32 prefixWidth = querySettings.PrefixColumnsSize();
+    auto* outSettings = settings->MutableQuerySettings();
+    for (const auto& column : querySettings.GetPrefixColumns()) {
+        outSettings->AddPrefixColumns()->CopyFrom(column);
+    }
+
+    TVector<NScheme::TTypeInfo> prefixTypes;
+    prefixTypes.reserve(prefixWidth);
+    for (const auto& column : querySettings.GetPrefixColumns()) {
+        prefixTypes.push_back(NScheme::TypeInfoFromProto(column.GetTypeId(), column.GetTypeInfo()));
+    }
+
+    auto skipOptional = [](NMiniKQL::TType* type) {
+        while (type && type->GetKind() == NMiniKQL::TType::EKind::Optional) {
+            type = static_cast<NMiniKQL::TOptionalType*>(type)->GetItemType();
+        }
+        return type;
+    };
+
+    auto addPrefixRow = [&](TVector<TCell>&& cells) {
+        YQL_ENSURE(cells.size() == prefixWidth, "Prefix IN row size mismatch");
+        outSettings->AddPrefixRows(TSerializedCellVec::Serialize(cells));
+    };
+
+    auto addCollectionItem = [&](const NUdf::TUnboxedValue& item, NMiniKQL::TType* itemType) {
+        if (!item.HasValue()) {
+            return; // NULL never matches an equality/IN predicate
+        }
+        itemType = skipOptional(itemType);
+        TVector<TCell> cells;
+        cells.reserve(prefixWidth);
+        if (itemType && itemType->GetKind() == NMiniKQL::TType::EKind::Tuple) {
+            auto* tupleType = static_cast<NMiniKQL::TTupleType*>(itemType);
+            YQL_ENSURE(tupleType->GetElementsCount() == prefixWidth, "Prefix IN tuple row size mismatch");
+            for (ui32 i = 0; i < prefixWidth; ++i) {
+                auto element = item.GetElement(i);
+                if (!element.HasValue()) {
+                    return;
+                }
+                cells.push_back(NMiniKQL::MakeCell(prefixTypes[i], element, TxAlloc->TypeEnv, true));
+            }
+        } else if (itemType && itemType->GetKind() == NMiniKQL::TType::EKind::Struct) {
+            auto* structType = static_cast<NMiniKQL::TStructType*>(itemType);
+            for (ui32 i = 0; i < prefixWidth; ++i) {
+                const auto& columnName = querySettings.GetPrefixColumns(i).GetName();
+                auto index = structType->FindMemberIndex(columnName);
+                YQL_ENSURE(index, "Prefix IN struct row is missing member '" << columnName << "'");
+                auto element = item.GetElement(*index);
+                if (!element.HasValue()) {
+                    return;
+                }
+                cells.push_back(NMiniKQL::MakeCell(prefixTypes[i], element, TxAlloc->TypeEnv, true));
+            }
+        } else if (prefixWidth == 1) {
+            cells.push_back(NMiniKQL::MakeCell(prefixTypes[0], item, TxAlloc->TypeEnv, true));
+        } else {
+            YQL_ENSURE(false, "Unsupported prefix IN row type: expected a tuple or struct");
+        }
+        addPrefixRow(std::move(cells));
+    };
+
+    if (prefixWidth > 0 && querySettings.PrefixValuesSize() > 0) {
+        bool expanded = false;
+
+        // A single value may be a collection of rows (a list/tuple/dict parameter).
+        if (querySettings.PrefixValuesSize() == 1) {
+            NMiniKQL::TType* valueType = nullptr;
+            auto value = ExtractPhyValue(
+                stageInfo, querySettings.GetPrefixValues(0),
+                TxAlloc->HolderFactory, TxAlloc->TypeEnv, NUdf::TUnboxedValuePod(), &valueType,
+                /* allowOptional */ false, /* allowCollectionTypes */ true);
+            auto* type = skipOptional(valueType);
+            if (type && type->GetKind() == NMiniKQL::TType::EKind::List) {
+                auto* itemType = static_cast<NMiniKQL::TListType*>(type)->GetItemType();
+                auto iter = value.GetListIterator();
+                for (NUdf::TUnboxedValue item; iter.Next(item);) {
+                    addCollectionItem(item, itemType);
+                }
+                expanded = true;
+            } else if (type && type->GetKind() == NMiniKQL::TType::EKind::Tuple) {
+                auto* tupleType = static_cast<NMiniKQL::TTupleType*>(type);
+                for (ui32 i = 0; i < tupleType->GetElementsCount(); ++i) {
+                    addCollectionItem(value.GetElement(i), tupleType->GetElementType(i));
+                }
+                expanded = true;
+            } else if (type && type->GetKind() == NMiniKQL::TType::EKind::Dict) {
+                auto* dictType = static_cast<NMiniKQL::TDictType*>(type);
+                auto iter = value.GetKeysIterator();
+                for (NUdf::TUnboxedValue key; iter.Next(key);) {
+                    addCollectionItem(key, dictType->GetKeyType());
+                }
+                expanded = true;
+            } else if (prefixWidth == 1) {
+                addCollectionItem(value, type);
+                expanded = true;
+            }
+        }
+
+        if (!expanded) {
+            const size_t valueCount = querySettings.PrefixValuesSize();
+            YQL_ENSURE(valueCount % prefixWidth == 0, "Prefix IN values must be a whole number of rows");
+            for (size_t start = 0; start < valueCount; start += prefixWidth) {
+                TVector<TCell> cells;
+                cells.reserve(prefixWidth);
+                bool hasNull = false;
+                for (ui32 i = 0; i < prefixWidth; ++i) {
+                    auto value = ExtractPhyValue(
+                        stageInfo, querySettings.GetPrefixValues(start + i),
+                        TxAlloc->HolderFactory, TxAlloc->TypeEnv, NUdf::TUnboxedValuePod());
+                    if (!value.HasValue()) {
+                        hasNull = true;
+                        break;
+                    }
+                    cells.push_back(NMiniKQL::MakeCell(prefixTypes[i], value, TxAlloc->TypeEnv, true));
+                }
+                if (!hasNull) {
+                    addPrefixRow(std::move(cells));
+                }
+            }
+        }
     }
 
     if (fullTextSource.HasTakeLimit()) {

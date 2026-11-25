@@ -135,7 +135,7 @@ struct TFulltextMatchContext {
     const TExprNode* Row = nullptr;
     bool EnableRegex = false;
     TVector<TString> PrefixColumns;
-    TVector<std::pair<TString, TExprNode::TPtr>> PrefixValues;
+    TPrefixValues PrefixValues;
 
     bool HasNgrams() const {
         return Analyzers->use_filter_ngram() || Analyzers->use_filter_edge_ngram();
@@ -422,27 +422,18 @@ TVector<TCoNameValueTuple> BuildFulltextNamedSettings(const TExprNode::TPtr& nam
 
 namespace {
 
-using TPrefixBindings = TVector<std::pair<TString, TExprNode::TPtr>>;
-
 struct TFulltextPredicates {
     TNodeOnNodeOwnedMap Replaces;
     std::vector<TFulltextQuery> Queries;
-    TPrefixBindings PrefixBindings;
+    TPrefixValues PrefixValues;
+    TMaybe<TKqpReadTableFullTextIndexSettings::TPrefixBinding> PrefixBinding;
     bool HasErrors = false;
 
     TVector<TCoNameValueTuple> BuildSettings(TExprContext& ctx, TPositionHandle pos) const {
         auto settings = BuildFulltextNamedSettings(Queries.front().NamedOptions, ctx, pos);
 
-        for (const auto& [column, value] : PrefixBindings) {
-            settings.push_back(Build<TCoNameValueTuple>(ctx, pos)
-                .Name<TCoAtom>()
-                    .Value(TKqpReadTableFullTextIndexSettings::PrefixColumnSettingName)
-                    .Build()
-                .Value<TExprList>()
-                    .Add<TCoAtom>().Value(column).Build()
-                    .Add(TExprBase(value))
-                    .Build()
-                .Done());
+        if (PrefixBinding) {
+            AppendPrefixBindingSettings(settings, *PrefixBinding, ctx, pos);
         }
 
         return settings;
@@ -552,7 +543,7 @@ struct TFulltextRestrictions {
 };
 
 TFulltextRestrictions CollectFulltextConjuncts(const TExprBase& body, const TFulltextMatchContext& matchContext,
-    bool hasRegex, const THashSet<TString>& prefixColumns, const auto& matchQuery, TFulltextPredicates& result,
+    bool hasRegex, TConstArrayRef<TString> prefixColumns, const auto& matchQuery, TFulltextPredicates& result,
     TExprContext& ctx)
 {
     // Regex can restrict the read only from a required filter predicate.
@@ -569,7 +560,7 @@ TFulltextRestrictions CollectFulltextConjuncts(const TExprBase& body, const TFul
     TExprNode::TPtr scoreRestriction;
     TNodeSet visitedNodes;
     VisitRequiredPredicates(hasRegex ? body.Ref().HeadPtr() : body.Ptr(), [&](const TExprNode::TPtr& expr) {
-        TryExtractPrefixValues(expr, prefixColumns, result.PrefixBindings, matchContext.Row);
+        TryExtractPrefixValues(expr, prefixColumns, result.PrefixValues, matchContext.Row);
 
         const auto* match = matchQuery(expr);
         if (!match) {
@@ -612,7 +603,7 @@ TFulltextRestrictions CollectFulltextConjuncts(const TExprBase& body, const TFul
 }
 
 TStringBuf GetFulltextPredicateError(const TFulltextMatchContext& matchContext, const TFulltextPredicates& result,
-    const TFulltextUsage& usage, const TFulltextRestrictions& restrictions, size_t prefixCount)
+    const TFulltextUsage& usage, const TFulltextRestrictions& restrictions)
 {
     ui64 ordinaryMatches = 0;
     bool hasNamedMatchOptions = false;
@@ -645,9 +636,6 @@ TStringBuf GetFulltextPredicateError(const TFulltextMatchContext& matchContext, 
     if (usage.ScoreCount > 0 && !restrictions.HasScoreRestriction) {
         return " Score restriction is not found in the predicate. It's required to put FulltextScore() > 0 constraint in the where clause.";
     }
-    if (result.PrefixBindings.size() < prefixCount) {
-        return " Prefixed fulltext index requires an equality predicate (column = <value>) on every prefix column.";
-    }
 
     return {};
 }
@@ -663,28 +651,11 @@ void ReportFulltextPredicateError(TExprContext& ctx, TPositionHandle pos, TStrin
     ctx.AddError(baseIssue);
 }
 
-TPrefixBindings OrderPrefixBindings(const TPrefixBindings& bindings, const TVector<TString>& prefixColumns) {
-    THashMap<TString, TExprNode::TPtr> byName;
-    for (const auto& [name, value] : bindings) {
-        byName[name] = value;
-    }
-
-    // Posting-table keys use index column order.
-    TPrefixBindings ordered;
-    ordered.reserve(prefixColumns.size());
-    for (const auto& column : prefixColumns) {
-        ordered.emplace_back(column, byName.at(column));
-    }
-
-    return ordered;
-}
-
 TFulltextPredicates MatchFulltextPredicates(const TExprBase& body, TExprContext& ctx, TStringBuf indexName,
     const TFulltextMatchContext& matchContext)
 {
     TFulltextPredicates result;
-    result.PrefixBindings = matchContext.PrefixValues;
-    const THashSet<TString> prefixColumns{matchContext.PrefixColumns.begin(), matchContext.PrefixColumns.end()};
+    result.PrefixValues = matchContext.PrefixValues;
 
     THashMap<const TExprNode*, TFulltextQuery> matchedQueries;
     auto matchQuery = [&](const TExprNode::TPtr& expr) -> const TFulltextQuery* {
@@ -700,13 +671,20 @@ TFulltextPredicates MatchFulltextPredicates(const TExprBase& body, TExprContext&
     };
 
     const auto usage = InspectFulltextUsage(body, matchContext, matchQuery, result.Replaces, ctx);
-    const auto restrictions = CollectFulltextConjuncts(body, matchContext, usage.HasRegex, prefixColumns, matchQuery, result, ctx);
-    const auto explain = GetFulltextPredicateError(matchContext, result, usage, restrictions, prefixColumns.size());
+    const auto restrictions = CollectFulltextConjuncts(body, matchContext, usage.HasRegex,
+        matchContext.PrefixColumns, matchQuery, result, ctx);
+    auto explain = GetFulltextPredicateError(matchContext, result, usage, restrictions);
+    if (explain.empty()) {
+        auto binding = BuildPrefixBinding(matchContext.PrefixColumns, result.PrefixValues);
+        if (!binding) {
+            explain = " Prefixed fulltext index requires an equality predicate or IN on every prefix column.";
+        } else {
+            result.PrefixBinding = std::move(*binding);
+        }
+    }
     if (!explain.empty()) {
         ReportFulltextPredicateError(ctx, body.Pos(), indexName, explain);
         result.HasErrors = true;
-    } else if (!prefixColumns.empty()) {
-        result.PrefixBindings = OrderPrefixBindings(result.PrefixBindings, matchContext.PrefixColumns);
     }
 
     return result;
@@ -779,22 +757,93 @@ bool IsSmallRegexPrimaryRange(const IPredicateRangeExtractor::TBuildResult& rang
     return false;
 }
 
-TExprNode::TPtr BuildPrefixFilter(TPositionHandle pos, const TPrefixBindings& bindings, TExprContext& ctx) {
-    if (bindings.empty()) {
+TExprNode::TPtr BuildPrefixFilter(TPositionHandle pos,
+    const TMaybe<TKqpReadTableFullTextIndexSettings::TPrefixBinding>& prefixBinding, TExprContext& ctx)
+{
+    if (!prefixBinding || prefixBinding->Empty()) {
         return {};
     }
 
     // Restore prefix predicates from the index-key ranges.
+    const auto& binding = *prefixBinding;
     auto row = ctx.NewArgument(pos, "scanRow");
-    TExprNode::TListType predicates;
-    for (const auto& [column, value] : bindings) {
-        auto member = Build<TCoMember>(ctx, pos).Struct(row).Name().Build(column).Done();
-        predicates.push_back(ctx.NewCallable(pos, "==", {member.Ptr(), value}));
+    const auto falseBool = Build<TCoBool>(ctx, pos).Literal().Build("false").Done().Ptr();
+
+    TVector<TExprNode::TPtr> members;
+    members.reserve(binding.Columns.size());
+    for (const auto& column : binding.Columns) {
+        members.push_back(Build<TCoMember>(ctx, pos).Struct(row).Name().Build(column).Done().Ptr());
     }
 
-    auto predicate = ctx.NewCallable(pos, "Coalesce", {
-        ctx.NewCallable(pos, "And", std::move(predicates)),
-        Build<TCoBool>(ctx, pos).Literal().Build("false").Done().Ptr()});
+    TExprNode::TPtr valuePredicate;
+    if (binding.Values.empty()) {
+        valuePredicate = falseBool;
+    } else if (binding.Values.size() == 1 && IsCollectionExpr(TExprBase(binding.Values.front()))) {
+        // IN over a collection expression: Contains(collection, row) / HasItems(Filter(...)).
+        auto collection = TExprBase(binding.Values.front());
+        const TTypeAnnotationNode* collectionType = collection.Ref().GetTypeAnn();
+        if (members.size() == 1) {
+            valuePredicate = ctx.NewCallable(pos, "Contains", {collection.Ptr(), members.front()});
+        } else {
+            const TTypeAnnotationNode* itemType = nullptr;
+            bool isList = false;
+            if (collectionType && collectionType->GetKind() == ETypeAnnotationKind::List) {
+                itemType = collectionType->Cast<TListExprType>()->GetItemType();
+                isList = true;
+            } else if (collectionType && collectionType->GetKind() == ETypeAnnotationKind::Tuple) {
+                const auto& items = collectionType->Cast<TTupleExprType>()->GetItems();
+                itemType = items.empty() ? nullptr : items.front();
+            } else if (collectionType && collectionType->GetKind() == ETypeAnnotationKind::Dict) {
+                itemType = collectionType->Cast<TDictExprType>()->GetKeyType();
+            }
+            if (itemType && itemType->GetKind() == ETypeAnnotationKind::Optional) {
+                itemType = itemType->Cast<TOptionalExprType>()->GetItemType();
+            }
+
+            if (itemType && itemType->GetKind() == ETypeAnnotationKind::Tuple) {
+                valuePredicate = ctx.NewCallable(pos, "Contains",
+                    {collection.Ptr(), ctx.NewCallable(pos, "AsTuple", std::move(members))});
+            } else if (isList && itemType && itemType->GetKind() == ETypeAnnotationKind::Struct) {
+                auto itemArg = ctx.NewArgument(pos, "prefixRow");
+                TExprNode::TListType equalities;
+                for (size_t i = 0; i < binding.Columns.size(); ++i) {
+                    auto itemMember = Build<TCoMember>(ctx, pos)
+                        .Struct(itemArg).Name().Build(binding.Columns[i]).Done();
+                    equalities.push_back(ctx.NewCallable(pos, "==", {itemMember.Ptr(), members[i]}));
+                }
+                auto condition = equalities.size() == 1
+                    ? equalities.front()
+                    : ctx.NewCallable(pos, "And", std::move(equalities));
+                condition = ctx.NewCallable(pos, "Coalesce", {condition, falseBool});
+                auto lambda = ctx.NewLambda(pos, ctx.NewArguments(pos, {itemArg}), std::move(condition));
+                auto filtered = ctx.NewCallable(pos, "Filter", {collection.Ptr(), lambda});
+                valuePredicate = ctx.NewCallable(pos, "HasItems", {filtered});
+            } else {
+                ctx.AddError(TIssue(ctx.GetPosition(pos),
+                    "Unsupported collection type in a prefix IN predicate of a prefixed fulltext index"));
+                valuePredicate = falseBool;
+            }
+        }
+    } else {
+        // Literal rows: OR over rows of AND(column == value).
+        const size_t width = members.size();
+        YQL_ENSURE(width > 0 && binding.Values.size() % width == 0);
+        TExprNode::TListType rowPredicates;
+        for (size_t start = 0; start < binding.Values.size(); start += width) {
+            TExprNode::TListType equalities;
+            for (size_t i = 0; i < width; ++i) {
+                equalities.push_back(ctx.NewCallable(pos, "==", {members[i], binding.Values[start + i]}));
+            }
+            rowPredicates.push_back(equalities.size() == 1
+                ? equalities.front()
+                : ctx.NewCallable(pos, "And", std::move(equalities)));
+        }
+        valuePredicate = rowPredicates.size() == 1
+            ? rowPredicates.front()
+            : ctx.NewCallable(pos, "Or", std::move(rowPredicates));
+    }
+
+    auto predicate = ctx.NewCallable(pos, "Coalesce", {valuePredicate, falseBool});
     return ctx.NewLambda(pos, ctx.NewArguments(pos, {row}), ctx.NewCallable(pos, "OptionalIf", {predicate, row}));
 }
 
@@ -883,12 +932,13 @@ struct TFulltextScan {
 };
 
 TFulltextScan BuildFulltextFallbackScan(const TCoFlatMap& flatMap, const TReadMatch& read,
-    const TVector<TString>& prefixColumns, const TPrefixBindings& prefixBindings, TExprNode::TPtr scanCondition,
+    const TVector<TString>& prefixColumns,
+    const TMaybe<TKqpReadTableFullTextIndexSettings::TPrefixBinding>& prefixBinding, TExprNode::TPtr scanCondition,
     TStringBuf reason, TExprContext& ctx, const TKqpOptimizeContext& kqpCtx, TTypeAnnotationContext& typesCtx,
     bool checkPrimaryKey = false, const TExprNode::TPtr& primaryCondition = {})
 {
     const auto& tableDesc = GetTableData(*kqpCtx.Tables, kqpCtx.Cluster, read.Table().Path());
-    auto prefixFilter = BuildPrefixFilter(flatMap.Pos(), prefixBindings, ctx);
+    auto prefixFilter = BuildPrefixFilter(flatMap.Pos(), prefixBinding, ctx);
     auto [fullRange, prompt, usePrimary] = BuildFallbackRanges(flatMap, tableDesc, prefixFilter, checkPrimaryKey,
         ctx, kqpCtx, typesCtx);
     if (usePrimary) {
@@ -1201,12 +1251,12 @@ TExprBase BuildFulltextReadPlan(const TCoFlatMap& flatMap, const TReadMatch& rea
         }
 
         if (scanReason) {
-            auto scan = BuildFulltextFallbackScan(flatMap, read, matchContext.PrefixColumns, predicates.PrefixBindings,
+            auto scan = BuildFulltextFallbackScan(flatMap, read, matchContext.PrefixColumns, predicates.PrefixBinding,
                 primaryCondition, scanReason, ctx, kqpCtx, typesCtx);
             return FilterFulltextRows(flatMap, scan.Input, predicates.Replaces, ctx);
         }
 
-        auto scan = BuildFulltextFallbackScan(flatMap, read, matchContext.PrefixColumns, predicates.PrefixBindings,
+        auto scan = BuildFulltextFallbackScan(flatMap, read, matchContext.PrefixColumns, predicates.PrefixBinding,
             noSearchTerms, "fallback when analyzer extracts no search terms", ctx, kqpCtx, typesCtx,
             checkPrimaryKey, primaryCondition);
         if (scan.PreferPrimary) {
@@ -1335,7 +1385,7 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const TExprBase& node, 
     }
 
     if (predicates.Queries.empty()) {
-        auto scan = BuildFulltextFallbackScan(flatMap, read, matchContext.PrefixColumns, predicates.PrefixBindings,
+        auto scan = BuildFulltextFallbackScan(flatMap, read, matchContext.PrefixColumns, predicates.PrefixBinding,
             MakeBool<true>(node.Pos(), ctx), "fallback because regex is not a required predicate", ctx, kqpCtx, typesCtx);
         return FilterFulltextRows(flatMap, scan.Input, predicates.Replaces, ctx);
     }

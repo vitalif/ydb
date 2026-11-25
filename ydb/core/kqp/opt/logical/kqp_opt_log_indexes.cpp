@@ -2201,52 +2201,290 @@ bool IsStructParameterMember(const TExprBase& value) {
 
 } // anonymous namespace
 
-void TryExtractPrefixValues(const TExprNode::TPtr& expr, const THashSet<TString>& prefixColumnsSet,
-    TVector<std::pair<TString, TExprNode::TPtr>>& prefixValues, const TExprNode* expectedRow)
+namespace {
+
+bool IsSupportedPrefixValue(TExprBase value, const TExprNode* expectedRow) {
+    return value.Maybe<TCoParameter>() || value.Maybe<TCoDataCtor>()
+        || (expectedRow && IsStructParameterMember(value));
+}
+
+TExprBase UnwrapPrefixValue(TExprBase value) {
+    return value.Maybe<TCoJust>() ? value.Cast<TCoJust>().Input() : value;
+}
+
+enum class ERowExtract {
+    Ok,
+    Skip,          // the row contains NULL and can never satisfy IN
+    Unsupported,
+};
+
+// Decomposes one literal IN row into a row of value exprs matching `columns` (lookup order).
+// A tuple row is positional; a struct row is matched by member name.
+ERowExtract ExtractPrefixRow(TExprBase row, TConstArrayRef<TString> columns, const TExprNode* expectedRow,
+    TVector<TExprNode::TPtr>& out)
 {
-    if (prefixColumnsSet.empty()) {
+    auto inner = UnwrapPrefixValue(row);
+
+    auto addValue = [&](TExprBase value) {
+        auto unwrapped = UnwrapPrefixValue(value);
+        if (unwrapped.Maybe<TCoNothing>()) {
+            return ERowExtract::Skip;
+        }
+        if (!IsSupportedPrefixValue(unwrapped, expectedRow)) {
+            return ERowExtract::Unsupported;
+        }
+        out.push_back(unwrapped.Ptr());
+        return ERowExtract::Ok;
+    };
+
+    TVector<TExprBase> elements;
+    if (inner.Ref().IsList()) {
+        for (const auto& item : inner.Ref().Children()) {
+            elements.push_back(TExprBase(item));
+        }
+    } else if (inner.Ref().IsCallable({"AsTuple", "Tuple"})) {
+        for (const auto& item : inner.Ref().Children()) {
+            elements.push_back(TExprBase(item));
+        }
+    } else if (inner.Maybe<TCoAsStruct>()) {
+        const auto asStruct = inner.Cast<TCoAsStruct>();
+        for (const auto& column : columns) {
+            TMaybeNode<TExprBase> memberValue;
+            for (const auto& item : asStruct) {
+                if (item.Size() != 2) {
+                    return ERowExtract::Unsupported;
+                }
+                auto name = item.Item(0).Maybe<TCoAtom>();
+                if (name && name.Cast().StringValue() == column) {
+                    memberValue = TExprBase(item.Item(1));
+                    break;
+                }
+            }
+            if (!memberValue) {
+                return ERowExtract::Unsupported;
+            }
+            elements.push_back(memberValue.Cast());
+        }
+    } else if (columns.size() == 1) {
+        elements.push_back(inner);
+    } else {
+        return ERowExtract::Unsupported;
+    }
+
+    if (elements.size() != columns.size()) {
+        return ERowExtract::Unsupported;
+    }
+
+    for (const auto& element : elements) {
+        auto status = addValue(element);
+        if (status != ERowExtract::Ok) {
+            out.clear();
+            return status;
+        }
+    }
+    return ERowExtract::Ok;
+}
+
+} // anonymous namespace
+
+// Extract prefix bindings from a predicate node:
+//   - `==`: one side is Member(row, prefixCol), the other a parameter, a member of a
+//     struct parameter, or a literal;
+//   - `IN`: Lookup is Member(row, prefixCol) or a tuple of such members that must list every
+//     prefix column in index key order. Collection is a literal list/set/dict of rows or a
+//     parameter/struct-member of one (kept as a single expression, expanded at execution).
+// A plain equality is just a one-row IN: equalities are collected separately and collapsed by
+// BuildPrefixBinding when there is no IN.
+void TryExtractPrefixValues(const TExprNode::TPtr& expr, TConstArrayRef<TString> prefixColumns,
+    TPrefixValues& values, const TExprNode* expectedRow)
+{
+    if (prefixColumns.empty()) {
         return;
     }
-    auto eq = TExprBase(expr).Maybe<TCoCmpEqual>();
-    if (!eq) {
-        return;
-    }
-    auto trySide = [&](TExprBase member, TExprBase value) {
+
+    auto addColumn = [&](TExprBase member, TVector<TString>& columns) {
         auto m = member.Maybe<TCoMember>();
         if (!m) {
             return false;
         }
-
         if (expectedRow && m.Cast().Struct().Raw() != expectedRow) {
             return false;
         }
-
-        TString col = m.Cast().Name().StringValue();
-        if (!prefixColumnsSet.contains(col)) {
+        TString column = TString(m.Cast().Name().StringValue());
+        if (!AnyOf(prefixColumns, [&](const TString& c) { return c == column; })) {
             return false;
         }
-
-        auto inner = value.Maybe<TCoJust>() ? value.Cast<TCoJust>().Input() : value;
-        const bool isStructParameterMember = expectedRow && IsStructParameterMember(inner);
-
-        if (!inner.Maybe<TCoParameter>() && !inner.Maybe<TCoDataCtor>() && !isStructParameterMember) {
-            return false;
-        }
-        if (AnyOf(prefixValues, [&](const auto& p) { return p.first == col; })) {
-            return true; // already captured
-        }
-        prefixValues.emplace_back(col, value.Ptr());
+        columns.push_back(std::move(column));
         return true;
     };
-    if (!trySide(eq.Cast().Left(), eq.Cast().Right())) {
-        trySide(eq.Cast().Right(), eq.Cast().Left());
+
+    if (auto eq = TExprBase(expr).Maybe<TCoCmpEqual>()) {
+        auto trySide = [&](TExprBase member, TExprBase value) {
+            TVector<TString> columns;
+            if (!addColumn(member, columns)) {
+                return false;
+            }
+            auto inner = UnwrapPrefixValue(value);
+            if (!IsSupportedPrefixValue(inner, expectedRow)) {
+                return false;
+            }
+            if (AnyOf(values.Equalities, [&](const auto& p) { return p.first == columns.front(); })) {
+                return true; // already captured
+            }
+            values.Equalities.emplace_back(std::move(columns.front()), inner.Ptr());
+            return true;
+        };
+        if (!trySide(eq.Cast().Left(), eq.Cast().Right())) {
+            trySide(eq.Cast().Right(), eq.Cast().Left());
+        }
+        return;
     }
+
+    auto sqlIn = TExprBase(expr).Maybe<TCoSqlIn>();
+    if (!sqlIn) {
+        return;
+    }
+
+    auto lookup = UnwrapPrefixValue(sqlIn.Cast().Lookup());
+    TVector<TString> columns;
+    if (lookup.Ref().IsList() || lookup.Ref().IsCallable({"AsTuple", "Tuple"})) {
+        for (const auto& item : lookup.Ref().Children()) {
+            if (!addColumn(TExprBase(item), columns)) {
+                return;
+            }
+        }
+    } else if (!addColumn(lookup, columns)) {
+        return;
+    }
+
+    // The IN must cover exactly the whole prefix, listed in index key order.
+    if (columns.size() != prefixColumns.size()) {
+        return;
+    }
+    for (size_t i = 0; i < columns.size(); ++i) {
+        if (TStringBuf(columns[i]) != TStringBuf(prefixColumns[i])) {
+            return;
+        }
+    }
+    if (values.InBinding) {
+        return; // the first IN wins
+    }
+
+    TKqpReadTableFullTextIndexSettings::TPrefixBinding binding;
+    binding.Columns.assign(prefixColumns.begin(), prefixColumns.end());
+
+    auto collection = UnwrapPrefixValue(sqlIn.Cast().Collection());
+    if (collection.Maybe<TCoParameter>() || IsStructParameterMember(collection)) {
+        // A collection-typed parameter is expanded by the executer into individual rows.
+        binding.Values.push_back(collection.Ptr());
+        values.InBinding = std::move(binding);
+        return;
+    }
+
+    auto addItem = [&](TExprBase item) -> bool {
+        TVector<TExprNode::TPtr> row;
+        switch (ExtractPrefixRow(item, binding.Columns, expectedRow, row)) {
+            case ERowExtract::Ok:
+                binding.Values.insert(binding.Values.end(), row.begin(), row.end());
+                return true;
+            case ERowExtract::Skip:
+                return true;
+            case ERowExtract::Unsupported:
+                return false;
+        }
+        return false;
+    };
+
+    if (auto asList = collection.Maybe<TCoAsList>()) {
+        for (size_t i = 0; i < asList.Cast().ArgCount(); ++i) {
+            if (!addItem(TExprBase(asList.Cast().Arg(i)))) {
+                return;
+            }
+        }
+    } else if (auto asDict = collection.Maybe<TCoAsDict>()) {
+        for (const auto& pair : asDict.Cast().Args()) {
+            const auto& pairRef = pair.Ref();
+            if (pairRef.ChildrenSize() != 2 || !addItem(TExprBase(pairRef.ChildPtr(0)))) {
+                return;
+            }
+        }
+    } else if (collection.Ref().IsCallable({"AsSet", "AsSetStrict", "AsSetMayWarn"})) {
+        for (const auto& item : collection.Ref().Children()) {
+            if (!addItem(TExprBase(item))) {
+                return;
+            }
+        }
+    } else if (auto list = collection.Maybe<TExprList>()) {
+        for (const auto& item : list.Cast()) {
+            if (!addItem(item)) {
+                return;
+            }
+        }
+    } else {
+        return;
+    }
+
+    values.InBinding = std::move(binding);
 }
 
-TVector<std::pair<TString, TExprNode::TPtr>> ExtractRangePrefix(const TReadMatch& read, TConstArrayRef<TString> prefixColumns)
+TMaybe<TKqpReadTableFullTextIndexSettings::TPrefixBinding> BuildPrefixBinding(
+    TConstArrayRef<TString> prefixColumns, const TPrefixValues& values)
+{
+    TKqpReadTableFullTextIndexSettings::TPrefixBinding binding;
+    if (prefixColumns.empty()) {
+        return binding; // a non-prefixed index
+    }
+    if (values.InBinding) {
+        return *values.InBinding;
+    }
+
+    // No IN: every prefix column must be equality-bound; the equalities form one row in key order.
+    binding.Columns.assign(prefixColumns.begin(), prefixColumns.end());
+    binding.Values.reserve(prefixColumns.size());
+    for (const auto& column : prefixColumns) {
+        auto it = FindIf(values.Equalities, [&](const auto& p) { return p.first == column; });
+        if (it == values.Equalities.end()) {
+            return Nothing();
+        }
+        binding.Values.push_back(it->second);
+    }
+    return binding;
+}
+
+// Emits the single "PrefixBinding" setting: leading prefix columns and their IN values
+// (flat scalar rows, or one collection expression).
+void AppendPrefixBindingSettings(TVector<TCoNameValueTuple>& settings,
+    const TKqpReadTableFullTextIndexSettings::TPrefixBinding& binding,
+    TExprContext& ctx, TPositionHandle pos)
+{
+    if (binding.Empty()) {
+        return;
+    }
+
+    auto columnsList = Build<TExprList>(ctx, pos);
+    for (const auto& column : binding.Columns) {
+        columnsList.Add(ctx.NewAtom(pos, column));
+    }
+    auto valuesList = Build<TExprList>(ctx, pos);
+    for (const auto& value : binding.Values) {
+        valuesList.Add(value);
+    }
+
+    settings.push_back(Build<TCoNameValueTuple>(ctx, pos)
+        .Name<TCoAtom>()
+            .Value(TKqpReadTableFullTextIndexSettings::PrefixBindingSettingName)
+            .Build()
+        .Value<TExprList>()
+            .Add(columnsList.Done())
+            .Add(valuesList.Done())
+        .Build()
+        .Done());
+}
+
+TPrefixValues ExtractRangePrefix(const TReadMatch& read, TConstArrayRef<TString> prefixColumns)
 {
     // Range extraction may store prefix equalities as a point range.
-    TVector<std::pair<TString, TExprNode::TPtr>> seedPrefixColumns;
+    TPrefixValues seedPrefixColumns;
     if (!prefixColumns.empty() && read.Read.IsValid()) {
         auto range = read.Read.Cast().Range();
         auto from = range.From();
@@ -2256,7 +2494,7 @@ TVector<std::pair<TString, TExprNode::TPtr>> ExtractRangePrefix(const TReadMatch
                 auto value = from.Arg(i);
                 auto inner = value.Maybe<TCoJust>() ? value.Cast<TCoJust>().Input() : value;
                 if (inner.Maybe<TCoParameter>() || inner.Maybe<TCoDataCtor>() || IsStructParameterMember(inner)) {
-                    seedPrefixColumns.emplace_back(prefixColumns[i], value.Ptr());
+                    seedPrefixColumns.Equalities.emplace_back(prefixColumns[i], value.Ptr());
                 }
             }
         }
@@ -2783,9 +3021,8 @@ TMaybeNode<TExprBase> KqpRewriteHybridRankTopSort(const TExprBase& node, TExprCo
         return false;
     };
 
-    using TPrefixColumns = TVector<std::pair<TString, TExprNode::TPtr>>;
-    auto extractEqualityColumns = [&](const THashSet<TString>& columns) {
-        TPrefixColumns extracted;
+    auto extractPrefixValues = [&](TConstArrayRef<TString> columns) {
+        TPrefixValues extracted;
         if (!origPred) {
             return extracted;
         }
@@ -2814,31 +3051,44 @@ TMaybeNode<TExprBase> KqpRewriteHybridRankTopSort(const TExprBase& node, TExprCo
         return extracted;
     };
 
-    auto extractPrefixColumns = [&](const TIndexDescription& index) -> TMaybe<TPrefixColumns> {
+    auto extractPrefixBinding = [&](const TIndexDescription& index)
+        -> TMaybe<TKqpReadTableFullTextIndexSettings::TPrefixBinding>
+    {
         if (index.KeyColumns.size() <= 1) {
-            return TPrefixColumns{};
+            return TKqpReadTableFullTextIndexSettings::TPrefixBinding{};
         }
 
-        THashSet<TString> prefixColumnSet;
-        for (size_t i = 0; i + 1 < index.KeyColumns.size(); ++i) {
-            prefixColumnSet.insert(index.KeyColumns[i]);
-        }
-        const auto extracted = extractEqualityColumns(prefixColumnSet);
+        TVector<TString> prefixColumns(index.KeyColumns.begin(), index.KeyColumns.end() - 1);
+        return BuildPrefixBinding(prefixColumns, extractPrefixValues(prefixColumns));
+    };
 
-        TPrefixColumns ordered;
-        ordered.reserve(index.KeyColumns.size() - 1);
-
-        for (size_t i = 0; i + 1 < index.KeyColumns.size(); ++i) {
-            const auto& prefixColumn = index.KeyColumns[i];
-            auto value = FindIf(extracted, [&](const auto& item) {
-                return item.first == prefixColumn;
-            });
-            if (value == extracted.end()) {
-                return Nothing();
-            }
-            ordered.emplace_back(prefixColumn, value->second);
+    // A vector-index read binds exactly one prefix per row. A one-row scalar binding is
+    // therefore the only supported form; an IN over several rows makes the index unbound.
+    auto toSingleValueColumns = [](const TMaybe<TKqpReadTableFullTextIndexSettings::TPrefixBinding>& binding)
+        -> TMaybe<TVector<std::pair<TString, TExprNode::TPtr>>>
+    {
+        if (!binding) {
+            return Nothing();
         }
-        return ordered;
+        const auto& values = binding->Values;
+        if (!values.empty() && values.size() == 1 && IsCollectionExpr(TExprBase(values.front()))) {
+            return Nothing();
+        }
+        if (values.size() != binding->Columns.size()) {
+            return Nothing();
+        }
+        TVector<std::pair<TString, TExprNode::TPtr>> result;
+        result.reserve(values.size());
+        for (size_t i = 0; i < values.size(); ++i) {
+            result.emplace_back(binding->Columns[i], values[i]);
+        }
+        return result;
+    };
+
+    auto extractPrefixColumns = [&](const TIndexDescription& index)
+        -> TMaybe<TVector<std::pair<TString, TExprNode::TPtr>>>
+    {
+        return toSingleValueColumns(extractPrefixBinding(index));
     };
 
     auto isFulltextRelevanceIndex = [](const TIndexDescription& index) {
@@ -2861,7 +3111,8 @@ TMaybeNode<TExprBase> KqpRewriteHybridRankTopSort(const TExprBase& node, TExprCo
         TMaybe<ui64> LimitOverride;
         size_t Index;                  // position; used for unique synthetic column names
         bool IsSimilarity;             // fulltext relevance and Knn similarities rank larger-is-better
-        TPrefixColumns PrefixColumns;  // ordered equality bindings for index key columns before the scored column
+        TMaybe<TKqpReadTableFullTextIndexSettings::TPrefixBinding> PrefixBinding; // fulltext branch
+        TVector<std::pair<TString, TExprNode::TPtr>> PrefixColumns; // vector branch: one value per prefix column
         // Filled during build:
         TExprNode::TPtr List;          // ordered {pk, ScoreCol} candidate list
         TString ScoreCol;              // relevance column (fulltext) or per-branch distance column (vector)
@@ -2905,9 +3156,12 @@ TMaybeNode<TExprBase> KqpRewriteHybridRankTopSort(const TExprBase& node, TExprCo
 
             // A fixed text value gives every surviving row the same relevance score.
             // Reject this degenerate branch regardless of how its index is selected.
-            if (!extractEqualityColumns({b.ScoredColumn}).empty()) {
-                return addError(TStringBuilder() << "FullTextScore column '" << b.ScoredColumn
-                    << "' is fixed by an equality predicate in WHERE; it cannot be used for hybrid ranking");
+            {
+                auto scoredValues = extractPrefixValues(TVector<TString>{b.ScoredColumn});
+                if (!scoredValues.Equalities.empty() || bool(scoredValues.InBinding)) {
+                    return addError(TStringBuilder() << "FullTextScore column '" << b.ScoredColumn
+                        << "' is fixed by an equality predicate in WHERE; it cannot be used for hybrid ranking");
+                }
             }
 
             if (indexOverride) {
@@ -2931,13 +3185,13 @@ TMaybeNode<TExprBase> KqpRewriteHybridRankTopSort(const TExprBase& node, TExprCo
                     return addError(TStringBuilder() << "fulltext index '" << *indexOverride
                         << "' is not built on the FullTextScore column '" << b.ScoredColumn << "'");
                 }
-                auto prefixColumns = extractPrefixColumns(*idx);
-                if (!prefixColumns) {
+                auto prefixBinding = extractPrefixBinding(*idx);
+                if (!prefixBinding) {
                     return addError(TStringBuilder() << "prefixed fulltext index '" << *indexOverride
                         << "' requires equality predicates on every prefix column in WHERE");
                 }
                 b.IndexName = *indexOverride;
-                b.PrefixColumns = std::move(*prefixColumns);
+                b.PrefixBinding = std::move(prefixBinding);
             } else {
                 ui32 matches = 0;
                 const TIndexDescription* unboundPrefixedIndex = nullptr;
@@ -2946,15 +3200,15 @@ TMaybeNode<TExprBase> KqpRewriteHybridRankTopSort(const TExprBase& node, TExprCo
                         && isFulltextRelevanceIndex(idx)
                         && !idx.KeyColumns.empty() && idx.KeyColumns.back() == b.ScoredColumn)
                     {
-                        auto prefixColumns = extractPrefixColumns(idx);
-                        if (!prefixColumns) {
+                        auto prefixBinding = extractPrefixBinding(idx);
+                        if (!prefixBinding) {
                             if (!unboundPrefixedIndex) {
                                 unboundPrefixedIndex = &idx;
                             }
                             continue;
                         }
                         b.IndexName = idx.Name;
-                        b.PrefixColumns = std::move(*prefixColumns);
+                        b.PrefixBinding = std::move(prefixBinding);
                         ++matches;
                     }
                 }
@@ -3161,14 +3415,8 @@ TMaybeNode<TExprBase> KqpRewriteHybridRankTopSort(const TExprBase& node, TExprCo
             TVector<TString> ftColumns = pkColumns;
             ftColumns.push_back(relevanceCol);
             auto ftSettings = BuildFulltextNamedSettings(b.FulltextNamedOptions, ctx, pos);
-            for (const auto& [column, value] : b.PrefixColumns) {
-                ftSettings.push_back(Build<TCoNameValueTuple>(ctx, pos)
-                    .Name().Build(TKqpReadTableFullTextIndexSettings::PrefixColumnSettingName)
-                    .Value<TExprList>()
-                        .Add<TCoAtom>().Value(column).Build()
-                        .Add(TExprBase(value))
-                    .Build()
-                    .Done());
+            if (b.PrefixBinding) {
+                AppendPrefixBindingSettings(ftSettings, *b.PrefixBinding, ctx, pos);
             }
             ftSettings.push_back(Build<TCoNameValueTuple>(ctx, pos)
                 .Name().Build(TKqpReadTableFullTextIndexSettings::ItemsLimitSettingName)
@@ -3195,9 +3443,9 @@ TMaybeNode<TExprBase> KqpRewriteHybridRankTopSort(const TExprBase& node, TExprCo
             b.ScoreCol = TStringBuilder() << "__ydb_hybrid_distance_" << b.Index;
             TVector<TString> vecColumns = pkColumns;
             vecColumns.push_back(b.ScoredColumn);
-            for (const auto& prefix : b.PrefixColumns) {
-                if (!columnInList(vecColumns, prefix.first)) {
-                    vecColumns.push_back(prefix.first);
+            for (const auto& [column, value] : b.PrefixColumns) {
+                if (!columnInList(vecColumns, column)) {
+                    vecColumns.push_back(column);
                 }
             }
             const auto vecRead = Build<TKqlReadTableIndexRanges>(ctx, pos)

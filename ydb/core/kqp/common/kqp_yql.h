@@ -143,7 +143,7 @@ public:
     static constexpr TStringBuf MinimumShouldMatchSettingName = "MinimumShouldMatch";
     static constexpr TStringBuf ModeSettingName = "Mode";
     static constexpr TStringBuf TokensSettingName = "Tokens";
-    static constexpr TStringBuf PrefixColumnSettingName = "PrefixColumn";
+    static constexpr TStringBuf PrefixBindingSettingName = "PrefixBinding";
 
     TExprNode::TPtr ItemsLimit;
     TExprNode::TPtr SkipLimit;
@@ -153,11 +153,20 @@ public:
     TExprNode::TPtr MinimumShouldMatch;
     TExprNode::TPtr Mode;
     TExprNode::TPtr Tokens;
-    // Equality bindings for the index prefix columns: (column name, value expr).
-    // Value is a parameter or literal resolved at execution; ordered as the index prefix columns.
-    TVector<std::pair<TString, TExprNode::TPtr>> PrefixColumns;
 
-    void AddPrefixColumn(const TString& name, const TExprNode::TPtr& value) { PrefixColumns.emplace_back(name, value); }
+    // Bindings for the leading prefix columns of the posting key (index key order), always from
+    // an SQL IN (a plain equality is normalized to a one-row IN). Values is a flat list: rows of
+    // Columns.size() scalar exprs, or a single collection expr (List<Tuple>/List<Struct>/Dict)
+    // that the executer expands into rows. Empty Columns means a non-prefixed index.
+    struct TPrefixBinding {
+        TVector<TString> Columns;
+        TVector<TExprNode::TPtr> Values;
+
+        bool Empty() const { return Columns.empty(); }
+    };
+    TPrefixBinding PrefixBinding;
+
+    void SetPrefixBinding(TPrefixBinding binding) { PrefixBinding = std::move(binding); }
     void SetItemsLimit(const TExprNode::TPtr& expr) { ItemsLimit = expr; }
     void SetSkipLimit(const TExprNode::TPtr& expr) { SkipLimit = expr; }
     void SetBFactor(const TExprNode::TPtr& expr) { BFactor = expr; }
@@ -169,6 +178,13 @@ public:
 
     static TKqpReadTableFullTextIndexSettings Parse(const NNodes::TCoNameValueTupleList& node);
     NNodes::TCoNameValueTupleList BuildNode(TExprContext& ctx, TPositionHandle pos) const;
+};
+
+// Prefix bindings extracted from a fulltext predicate: per-column equalities and one SQL IN.
+// Equalities are collapsed into a single-row IN; the IN must cover all prefix columns.
+struct TPrefixValues {
+    TVector<std::pair<TString, NYql::TExprNode::TPtr>> Equalities;
+    TMaybe<TKqpReadTableFullTextIndexSettings::TPrefixBinding> InBinding;
 };
 
 struct TKqpReadTableSettings: public TSortingOperator<ERequestSorting::NONE> {

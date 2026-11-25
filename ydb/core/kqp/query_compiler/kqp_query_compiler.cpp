@@ -1717,15 +1717,11 @@ private:
                 }
             }
 
-            for (const auto& [colName, valuePtr] : settingsObj.PrefixColumns) {
-                auto* prefixProto = fullTextProto.MutableQuerySettings()->AddPrefixColumns();
-                auto* columnPtr = tableMeta->Columns.FindPtr(colName);
-                YQL_ENSURE(columnPtr, "Prefix column " << colName << " not found in table");
-                fillCol(columnPtr, prefixProto->MutableColumn());
+            auto fillPhyValue = [&](const TExprNode::TPtr& valuePtr, NKqpProto::TKqpPhyValue* valueProto) {
                 auto value = TExprBase(valuePtr);
                 auto inner = value.Maybe<TCoJust>() ? value.Cast<TCoJust>().Input() : value;
                 if (inner.Maybe<TCoParameter>()) {
-                    prefixProto->MutableValue()->MutableParamValue()->SetParamName(inner.Cast<TCoParameter>().Name().StringValue());
+                    valueProto->MutableParamValue()->SetParamName(inner.Cast<TCoParameter>().Name().StringValue());
                 } else if (auto member = inner.Maybe<TCoMember>()) {
                     auto parameter = member.Cast().Struct().Maybe<TCoParameter>();
                     YQL_ENSURE(parameter, "Unexpected fulltext prefix value callable '" << inner.Ref().Content() << "'");
@@ -1738,11 +1734,23 @@ private:
                     YQL_ENSURE(memberIndex, "Fulltext prefix parameter member '" << member.Cast().Name().Value()
                         << "' is missing from its struct type");
 
-                    auto* paramElement = prefixProto->MutableValue()->MutableParamElementValue();
+                    auto* paramElement = valueProto->MutableParamElementValue();
                     paramElement->SetParamName(parameter.Cast().Name().StringValue());
                     paramElement->SetElementIndex(*memberIndex);
                 } else {
-                    FillLiteralProto(inner.Cast<TCoDataCtor>(), *prefixProto->MutableValue()->MutableLiteralValue());
+                    FillLiteralProto(inner.Cast<TCoDataCtor>(), *valueProto->MutableLiteralValue());
+                }
+            };
+
+            const auto& prefixBinding = settingsObj.PrefixBinding;
+            if (!prefixBinding.Empty()) {
+                for (const auto& colName : prefixBinding.Columns) {
+                    auto* columnPtr = tableMeta->Columns.FindPtr(colName);
+                    YQL_ENSURE(columnPtr, "Prefix column " << colName << " not found in table");
+                    fillCol(columnPtr, fullTextProto.MutableQuerySettings()->AddPrefixColumns());
+                }
+                for (const auto& valuePtr : prefixBinding.Values) {
+                    fillPhyValue(valuePtr, fullTextProto.MutableQuerySettings()->AddPrefixValues());
                 }
             }
 

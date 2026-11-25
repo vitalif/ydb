@@ -23,7 +23,7 @@ enum class EJsonIndexSelectionMode {
 std::expected<TJsonIndexSettings, NYql::TIssue> CollectJsonIndexPredicate(const NYql::NNodes::TExprBase& body,
     const NYql::NNodes::TExprBase& node, NYql::TExprContext& ctx, const THashSet<TString>& jsonIndexedColumns,
     const TVector<TString>& prefixColumns = {},
-    const TVector<std::pair<TString, NYql::TExprNode::TPtr>>& seedPrefixColumns = {},
+    const NYql::TPrefixValues& seedPrefixColumns = {},
     EJsonIndexSelectionMode selectionMode = EJsonIndexSelectionMode::Explicit,
     const NYql::TExprNode* expectedRow = nullptr);
 

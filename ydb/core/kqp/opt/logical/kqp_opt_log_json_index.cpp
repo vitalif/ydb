@@ -857,7 +857,7 @@ std::optional<TPredicateCollectResult> VisitJsonPredicate(
 
 std::expected<TJsonIndexSettings, TIssue> CollectJsonIndexPredicate(
     const TExprBase& body, const TExprBase& node, TExprContext& ctx, const THashSet<TString>& indexedColumns,
-    const TVector<TString>& prefixColumns, const TVector<std::pair<TString, TExprNode::TPtr>>& seedPrefixColumns,
+    const TVector<TString>& prefixColumns, const TPrefixValues& seedPrefixColumns,
     EJsonIndexSelectionMode selectionMode, const TExprNode* expectedRow)
 {
     auto result = VisitJsonPredicate(body, ctx, indexedColumns);
@@ -912,15 +912,14 @@ std::expected<TJsonIndexSettings, TIssue> CollectJsonIndexPredicate(
     settings.SetMinimumShouldMatch(Build<TCoString>(ctx, node.Pos()).Literal().Build("").Done().Ptr());
     settings.SetTokens(ctx.NewList(node.Pos(), std::move(tokenNodes)));
 
-    // Extract prefix column equality predicates from the predicate tree
+    // Extract prefix column equality/IN predicates from the predicate tree
     if (!prefixColumns.empty()) {
-        TVector<std::pair<TString, TExprNode::TPtr>> capturedPrefixColumns = seedPrefixColumns;
-        const THashSet<TString> prefixColumnsSet{prefixColumns.begin(), prefixColumns.end()};
+        TPrefixValues capturedPrefixColumns = seedPrefixColumns;
         static const THashSet<TString> AllowedJsonExprs = {
             "And", "OptionalIf", "Just", "AssumeStrict"
         };
         TExprVisitPtrFunc extract = [&](const TExprNode::TPtr& expr) {
-            TryExtractPrefixValues(expr, prefixColumnsSet, capturedPrefixColumns, expectedRow);
+            TryExtractPrefixValues(expr, prefixColumns, capturedPrefixColumns, expectedRow);
             auto optionalIf = TExprBase(expr).Maybe<TCoOptionalIf>();
             if (optionalIf) {
                 VisitExpr(optionalIf.Cast().Predicate().Ptr(), extract);
@@ -939,18 +938,12 @@ std::expected<TJsonIndexSettings, TIssue> CollectJsonIndexPredicate(
         };
         VisitExpr(body.Ptr(), extract);
 
-        if (capturedPrefixColumns.size() < prefixColumns.size()) {
+        auto binding = BuildPrefixBinding(prefixColumns, capturedPrefixColumns);
+        if (!binding) {
             return std::unexpected(TIssue(ctx.GetPosition(node.Pos()),
-                "Prefixed JSON index requires an equality predicate (column = <value>) on every prefix column"));
+                "Prefixed JSON index requires an equality predicate or IN on every prefix column"));
         }
-
-        THashMap<TString, TExprNode::TPtr> byName;
-        for (auto& [name, value] : capturedPrefixColumns) {
-            byName[name] = value;
-        }
-        for (const auto& col : prefixColumns) {
-            settings.PrefixColumns.emplace_back(col, byName.at(col));
-        }
+        settings.SetPrefixBinding(std::move(*binding));
     }
 
     return TJsonIndexSettings{

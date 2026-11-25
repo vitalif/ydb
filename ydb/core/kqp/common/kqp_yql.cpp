@@ -6,6 +6,7 @@
 #include <yql/essentials/core/dq_integration/yql_dq_integration.h>
 
 #include <util/memory/pool.h>
+#include <util/string/cast.h>
 
 #include <optional>
 
@@ -271,12 +272,20 @@ TKqpReadTableFullTextIndexSettings TKqpReadTableFullTextIndexSettings::Parse(con
         } else if (name == TKqpReadTableFullTextIndexSettings::TokensSettingName) {
             YQL_ENSURE(tuple.Value().IsValid());
             settings.Tokens = tuple.Value().Cast().Ptr();
-        } else if (name == TKqpReadTableFullTextIndexSettings::PrefixColumnSettingName) {
-            // Value is a 2-element list: [Atom(columnName), valueExpr].
+        } else if (name == TKqpReadTableFullTextIndexSettings::PrefixBindingSettingName) {
+            // Value is List(List(Atom(column)...), List(valueExpr...)).
             YQL_ENSURE(tuple.Value().IsValid());
             auto list = tuple.Value().Cast<TExprList>();
             YQL_ENSURE(list.Size() == 2);
-            settings.AddPrefixColumn(TString(list.Item(0).Cast<TCoAtom>().Value()), list.Item(1).Ptr());
+
+            TKqpReadTableFullTextIndexSettings::TPrefixBinding binding;
+            for (const auto& column : list.Item(0).Cast<TExprList>()) {
+                binding.Columns.push_back(TString(column.Cast<TCoAtom>().Value()));
+            }
+            for (const auto& value : list.Item(1).Cast<TExprList>()) {
+                binding.Values.push_back(value.Ptr());
+            }
+            settings.SetPrefixBinding(std::move(binding));
         } else {
             YQL_ENSURE(false, "Unknown KqpReadTableFullTextIndex setting name '" << name << "'");
         }
@@ -345,12 +354,21 @@ NNodes::TCoNameValueTupleList TKqpReadTableFullTextIndexSettings::BuildNode(TExp
             .Done());
     }
 
-    for (const auto& [name, value] : PrefixColumns) {
+    if (!PrefixBinding.Empty()) {
+        auto columnsList = Build<TExprList>(ctx, pos);
+        for (const auto& column : PrefixBinding.Columns) {
+            columnsList.Add(ctx.NewAtom(pos, column));
+        }
+        auto valuesList = Build<TExprList>(ctx, pos);
+        for (const auto& value : PrefixBinding.Values) {
+            valuesList.Add(value);
+        }
+
         settings.emplace_back(Build<TCoNameValueTuple>(ctx, pos)
-            .Name().Build(PrefixColumnSettingName)
+            .Name().Build(PrefixBindingSettingName)
             .Value<TExprList>()
-                .Add<TCoAtom>().Build(name)
-                .Add(value)
+                .Add(columnsList.Done())
+                .Add(valuesList.Done())
             .Build()
             .Done());
     }

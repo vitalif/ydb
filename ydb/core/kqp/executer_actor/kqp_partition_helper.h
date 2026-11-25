@@ -67,9 +67,12 @@ TShardIdToInfoMap PrunePartitions(const NKqpProto::TKqpReadRangesSource& source,
     const NMiniKQL::THolderFactory& holderFactory, const NMiniKQL::TTypeEnvironment& typeEnv,
     const TPartitionPrunerConfig& prunerConfig, bool& isFullScan);
 
+// allowCollectionTypes lets a parameter resolve to a List/Tuple/Dict value. It is used by
+// callers that expand a collection themselves (e.g. SQL IN prefix bindings).
 NUdf::TUnboxedValue ExtractPhyValue(const TStageInfo& stageInfo, const NKqpProto::TKqpPhyValue& protoItemsLimit,
     const NMiniKQL::THolderFactory& holderFactory, const NMiniKQL::TTypeEnvironment& typeEnv,
-    const NUdf::TUnboxedValue& defaultValue, NMiniKQL::TType** valueType = nullptr, bool allowOptional = false);
+    const NUdf::TUnboxedValue& defaultValue, NMiniKQL::TType** valueType = nullptr, bool allowOptional = false,
+    bool allowCollectionTypes = false);
 
 // Returns the list of ColumnShards that can store rows from the specified range
 // NOTE: Unlike OLTP tables that store data in DataShards, data in OLAP tables is not range

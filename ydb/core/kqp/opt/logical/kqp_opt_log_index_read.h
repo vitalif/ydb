@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ydb/core/kqp/expr_nodes/kqp_expr_nodes.h>
+#include <ydb/core/kqp/common/kqp_yql.h>
 
 namespace NKikimr::NKqp::NOpt {
 
@@ -31,7 +32,7 @@ struct TReadMatch {
 NYql::NNodes::TCoAtomList MergeColumns(const NYql::NNodes::TCoAtomList& columns, const TVector<TString>& extraColumns,
     NYql::TExprContext& ctx);
 
-TVector<std::pair<TString, NYql::TExprNode::TPtr>> ExtractRangePrefix(const TReadMatch& read,
+NYql::TPrefixValues ExtractRangePrefix(const TReadMatch& read,
     TConstArrayRef<TString> prefixColumns);
 
 NYql::NNodes::TCoLambda NewLambdaFrom(NYql::TExprContext& ctx, NYql::TPositionHandle pos,

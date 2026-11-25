@@ -582,7 +582,7 @@ TShardIdToInfoMap PrunePartitions(const NKqpProto::TKqpPhyTableOperation& operat
 
 NUdf::TUnboxedValue ExtractPhyValue(const TStageInfo& stageInfo, const NKqpProto::TKqpPhyValue& protoPhyValue,
     const NMiniKQL::THolderFactory& holderFactory, const NMiniKQL::TTypeEnvironment& typeEnv,
-    const NUdf::TUnboxedValue& defaultValue, NMiniKQL::TType** valueType, bool allowOptional)
+    const NUdf::TUnboxedValue& defaultValue, NMiniKQL::TType** valueType, bool allowOptional, bool allowCollectionTypes)
 {
     if (valueType) {
         *valueType = nullptr;
@@ -609,10 +609,13 @@ NUdf::TUnboxedValue ExtractPhyValue(const TStageInfo& stageInfo, const NKqpProto
             }
 
             auto [type, value] = stageInfo.Meta.Tx.Params->GetParameterUnboxedValue(paramName);
-            YQL_ENSURE(type->GetKind() == NMiniKQL::TType::EKind::Data ||
-                type->GetKind() == NMiniKQL::TType::EKind::Tagged ||
-                (allowOptional && type->GetKind() == NMiniKQL::TType::EKind::Optional),
-                "Unexpected PhyValue kind " << (int)type->GetKind());
+            const auto kind = type->GetKind();
+            YQL_ENSURE(kind == NMiniKQL::TType::EKind::Data ||
+                kind == NMiniKQL::TType::EKind::Tagged ||
+                (allowOptional && kind == NMiniKQL::TType::EKind::Optional) ||
+                (allowCollectionTypes && (kind == NMiniKQL::TType::EKind::List ||
+                    kind == NMiniKQL::TType::EKind::Tuple || kind == NMiniKQL::TType::EKind::Dict)),
+                "Unexpected PhyValue kind " << (int)kind);
             if (valueType) {
                 *valueType = type;
             }
