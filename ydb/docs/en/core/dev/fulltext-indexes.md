@@ -152,6 +152,68 @@ LIMIT 20;
 
 Multiple filter columns are supported. The equality predicates may appear in any order in `WHERE`; {{ ydb-short-name }} reorders them internally to match the index column order.
 
+## Tokenizers {#tokenizers}
+
+A tokenizer splits text into terms (tokens) that go into the inverted index. When a query runs, the same tokenizer and filters are applied to the search expression, so text and queries must be tokenized the same way. The tokenizer is set by the `tokenizer` parameter in the `WITH` clause when creating an index; filters and analyzer presets are described below, and the full syntax is in [creating a fulltext index](../yql/reference/syntax/create_table/fulltext_index.md).
+
+{{ ydb-short-name }} provides four tokenizers:
+
+| `tokenizer` value | Splitting rules | Example for `Hello, this is test123: spaced-dog_cat 0123,456@!` |
+| --- | --- | --- |
+| `standard` | Follows Unicode word segmentation rules (similar to Lucene StandardTokenizer): splits on whitespace and punctuation | `Hello`, `this`, `is`, `test123`, `spaced`, `dog_cat`, `0123,456` |
+| `whitespace` | Splits only on whitespace; punctuation stays part of the token | `Hello,`, `this`, `is`, `test123:`, `spaced-dog_cat`, `0123,456@!` |
+| `alphanumeric` | Splits on any character that is not a letter or digit | `Hello`, `this`, `is`, `test123`, `spaced`, `dog`, `cat`, `0123`, `456` |
+| `keyword` | Does not split text: the entire string becomes a single token | `Hello, this is test123: spaced-dog_cat 0123,456@!` |
+
+* **`standard`** — the main choice for natural-language text. It keeps some characters that occur inside words and numbers: apostrophes, dots, commas, colons, and underscores. For example, `don't` and `3.14` stay single tokens, as does `dog_cat`, while `spaced-dog_cat` splits into `spaced` and `dog_cat` (a hyphen is a delimiter). Letters and digits can be part of the same token (`test123`). It handles different scripts correctly; punctuation and emoji are discarded and not indexed.
+* **`whitespace`** — splits text only on spaces, tabs, and other whitespace. All punctuation remains part of the token, so `word` and `word,` are different terms. Suitable for pre-tokenized text where terms are already separated by whitespace, or when punctuation is significant; the query must contain the same punctuation.
+* **`alphanumeric`** — keeps only letters and digits in tokens and treats every other character (spaces, hyphens, underscores, dots, commas, apostrophes, etc.) as a delimiter. It splits compound identifiers and numbers: `user_id` into `user` and `id`, `3.14` into `3` and `14`, `don't` into `don` and `t`. Useful for identifiers, codes, and technical fields.
+* **`keyword`** — does not split text: the entire column value is indexed as a single token. A search matches a document only if the analyzed query equals that token completely (taking filters into account, such as `use_filter_lowercase=true`). Suitable for exact-value fields: tags, categories, codes. With this tokenizer, multiple `FulltextMatch` predicates cannot be combined with `AND`.
+
+### Token filters {#filters}
+
+After tokenization, filters are applied to the tokens. They run in a fixed order:
+
+1. lowercasing (`use_filter_lowercase`);
+2. stop word removal (`use_filter_stopwords`);
+3. token length filtering (`use_filter_length`);
+4. Snowball stemming (`use_filter_snowball`);
+5. N-gram generation (`use_filter_ngram` or `use_filter_edge_ngram`).
+
+Filters that modify the tokens themselves (case, stop words, stemming) are applied identically to indexed text and to the search query. Filter parameters are set in the `WITH` clause:
+
+| Parameter | Value | Description |
+| --- | --- | --- |
+| `use_filter_lowercase` | `true` / `false` (default `false`) | Converts tokens to lowercase, making search case-insensitive. Also required for `ILIKE` search over a fulltext index with n-grams. |
+| `use_filter_stopwords` | `true` / `false` (default `false`) | Removes common stop words (for example, `the`, `and`). English and Russian are supported; if `language` is not set, English is used. |
+| `use_filter_length` | `true` / `false` (default `false`) | Enables token length filtering. Requires at least one of `filter_length_min` or `filter_length_max`. |
+| `filter_length_min` | integer from 1 to 1000 | Minimum token length in Unicode characters (inclusive); shorter tokens are not indexed. Applies only when `use_filter_length=true`. |
+| `filter_length_max` | integer from 1 to 1000 | Maximum token length in Unicode characters (inclusive); longer tokens are not indexed. Applies only when `use_filter_length=true`. If both are specified, `filter_length_min` must not exceed `filter_length_max`. |
+| `use_filter_snowball` | `true` / `false` (default `false`) | [Snowball](https://snowballstem.org/) stemming: words are reduced to their stems, so different word forms can be matched. Requires the `language` parameter. Cannot be combined with `use_filter_ngram` or `use_filter_edge_ngram`. |
+| `language` | string | One language or several comma-separated languages. Required when `use_filter_snowball=true`; also selects the language for stop words. Snowball supports `armenian`, `english`, `greek`, `russian`, `tamil`, and `yiddish`; languages in the list must use different scripts. |
+| `use_filter_ngram` | `true` / `false` (default `false`) | Splits each token into all n-grams (substrings) with lengths from `filter_ngram_min_length` to `filter_ngram_max_length`. Used for substring search, `Wildcard`, and `LIKE` / `ILIKE`; see [Substring search](#substr) for details. |
+| `use_filter_edge_ngram` | `true` / `false` (default `false`) | Splits each token into edge n-grams — only token prefixes. Suitable for autocomplete. Cannot be enabled together with `use_filter_ngram`. |
+| `filter_ngram_min_length` | integer from 1 to 20 | Minimum n-gram length in Unicode characters. Required when `use_filter_ngram=true` or `use_filter_edge_ngram=true`. |
+| `filter_ngram_max_length` | integer from 1 to 20 | Maximum n-gram length in Unicode characters. Required when `use_filter_ngram=true` or `use_filter_edge_ngram=true`; must be at least `filter_ngram_min_length`. |
+
+### Analyzer presets {#analyzers}
+
+Instead of setting `tokenizer` and filters explicitly, you can use the `analyzer` parameter, which applies a preset combination of settings:
+
+* `standard` — `tokenizer=standard`, `use_filter_lowercase=true`, and `use_filter_stopwords=true` (removes English stop words);
+* `snowball` — the same, plus stemming via `use_filter_snowball=true`; requires the `language` parameter, which can list several comma-separated languages, for example `"english, russian"` (`english` and `russian` are supported because the preset also enables stop word filtering);
+* `keyword` — `tokenizer=keyword` without additional filters.
+
+For example:
+
+```yql
+ALTER TABLE articles
+  ADD INDEX ft_index
+  GLOBAL USING fulltext_plain
+  ON (body)
+  WITH (analyzer="snowball", language="english, russian");
+```
+
 ## Primary key types {#primary-key}
 
 {% if feature_flags.enable_fulltext_index_row_id == false %}
