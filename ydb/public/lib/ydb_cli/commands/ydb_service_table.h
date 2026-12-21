@@ -247,6 +247,17 @@ public:
     TCommandIndexAddGlobalFulltextRelevance();
 };
 
+namespace NIndexAddHelpers {
+    std::vector<std::pair<std::string, TType>> BuildIndexKeyColumns(
+        NTable::EIndexType indexType,
+        const std::vector<std::string>& columns,
+        const NTable::TTableDescription& tableDescription);
+
+    std::pair<NTable::TExplicitPartitions, size_t> ParseExplicitPartitionsFromJson(
+        const TString& partitionKeys,
+        const std::vector<std::pair<std::string, TType>>& keyColumns);
+}
+
 class TCommandIndexDrop : public TYdbCommand, public TCommandWithPath {
 public:
     TCommandIndexDrop();

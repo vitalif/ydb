@@ -11,6 +11,7 @@ SRCS(
     cluster_ut.cpp
     oidc_credentials_ut.cpp
     completion_ut.cpp
+    ydb_service_table_ut.cpp
 )
 
 END()
