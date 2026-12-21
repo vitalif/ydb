@@ -77,6 +77,8 @@ TCommandIndexAdd::TCommandIndexAdd()
     AddCommand(std::make_unique<TCommandIndexAddGlobalAsync>());
     AddCommand(std::make_unique<TCommandIndexAddGlobalUnique>());
     AddCommand(std::make_unique<TCommandIndexAddGlobalJson>());
+    AddCommand(std::make_unique<TCommandIndexAddGlobalFulltextPlain>());
+    AddCommand(std::make_unique<TCommandIndexAddGlobalFulltextRelevance>());
 }
 
 TTableCommand::TTableCommand(const TString& name, const std::initializer_list<TString>& aliases, const TString& description)
@@ -1303,6 +1305,37 @@ void TCommandIndexAddGlobal::Config(TConfig& config) {
     config.Opts->AddLongOption("cover", "Ordered comma separated list of cover columns. (Data for those columns will be duplicated to index)")
         .RequiredArgument("CSV").StoreResult(&DataColumns);
 
+    if (IsFulltextIndex()) {
+        config.Opts->AddLongOption("analyzer", "Fulltext analyzer preset: standard, snowball, superlemmer, keyword.")
+            .RequiredArgument("NAME").StoreResult(&FulltextAnalyzer);
+        config.Opts->AddLongOption("tokenizer", "Fulltext tokenizer: standard, whitespace, alphanumeric, keyword.")
+            .RequiredArgument("NAME").StoreResult(&FulltextTokenizer);
+        config.Opts->AddLongOption("language", "Comma separated languages for language-sensitive fulltext filters.")
+            .RequiredArgument("LANG").StoreResult(&FulltextLanguage);
+        config.Opts->AddLongOption("use-filter-lowercase", "Convert fulltext tokens to lowercase.")
+            .RequiredArgument("BOOL").StoreResult(&FulltextUseFilterLowercase);
+        config.Opts->AddLongOption("use-filter-stopwords", "Filter fulltext stopwords.")
+            .RequiredArgument("BOOL").StoreResult(&FulltextUseFilterStopwords);
+        config.Opts->AddLongOption("use-filter-ngram", "Split fulltext tokens into n-grams.")
+            .RequiredArgument("BOOL").StoreResult(&FulltextUseFilterNgram);
+        config.Opts->AddLongOption("use-filter-edge-ngram", "Split fulltext tokens into edge n-grams.")
+            .RequiredArgument("BOOL").StoreResult(&FulltextUseFilterEdgeNgram);
+        config.Opts->AddLongOption("filter-ngram-min-length", "Minimum fulltext n-gram length.")
+            .RequiredArgument("NUM").StoreResult(&FulltextFilterNgramMinLength);
+        config.Opts->AddLongOption("filter-ngram-max-length", "Maximum fulltext n-gram length.")
+            .RequiredArgument("NUM").StoreResult(&FulltextFilterNgramMaxLength);
+        config.Opts->AddLongOption("use-filter-length", "Filter fulltext tokens by length.")
+            .RequiredArgument("BOOL").StoreResult(&FulltextUseFilterLength);
+        config.Opts->AddLongOption("filter-length-min", "Minimum fulltext token length.")
+            .RequiredArgument("NUM").StoreResult(&FulltextFilterLengthMin);
+        config.Opts->AddLongOption("filter-length-max", "Maximum fulltext token length.")
+            .RequiredArgument("NUM").StoreResult(&FulltextFilterLengthMax);
+        config.Opts->AddLongOption("use-filter-snowball", "Use Snowball stemming for fulltext tokens.")
+            .RequiredArgument("BOOL").StoreResult(&FulltextUseFilterSnowball);
+        config.Opts->AddLongOption("use-filter-superlemmer", "Use SuperLemmer stemming for fulltext tokens.")
+            .RequiredArgument("BOOL").StoreResult(&FulltextUseFilterSuperLemmer);
+    }
+
     config.SetFreeArgsNum(1);
     SetFreeArgTitle(0, "<table path>", "Path to a table");
     SetSchemePathCompletionForTables(config.Opts->GetOpts().GetFreeArgSpec(0));
@@ -1328,7 +1361,7 @@ int TCommandIndexAddGlobal::Run(TConfig& config) {
     }
 
     auto settings = NTable::TAlterTableSettings()
-        .AppendAddIndexes({NTable::TIndexDescription(IndexName, IndexType, columns, dataColumns)});
+        .AppendAddIndexes({BuildIndexDescription(columns, dataColumns, {})});
     auto session = client.GetSession().GetValueSync();
     NStatusHelpers::ThrowOnErrorOrPrintIssues(session);
     auto opResult = session.GetSession().AlterTableLong(Path, settings).GetValueSync();
@@ -1336,6 +1369,130 @@ int TCommandIndexAddGlobal::Run(TConfig& config) {
     PrintOperation(opResult, OutputFormat);
 
     return EXIT_SUCCESS;
+}
+
+bool TCommandIndexAddGlobal::IsFulltextIndex() const {
+    return IndexType == NTable::EIndexType::GlobalFulltextPlain
+        || IndexType == NTable::EIndexType::GlobalFulltextRelevance;
+}
+
+NTable::TFulltextIndexSettings TCommandIndexAddGlobal::BuildFulltextSettings(
+    const std::vector<std::string>& columns
+) const {
+    using TSettings = NTable::TFulltextIndexSettings;
+    using TAnalyzers = TSettings::TAnalyzers;
+    using ETokenizer = TSettings::ETokenizer;
+
+    if (columns.empty()) {
+        throw TMisuseException() << "At least one column should be provided for fulltext index";
+    }
+
+    TAnalyzers analyzers;
+    bool analyzersSpecified = false;
+
+    if (FulltextAnalyzer) {
+        const TString analyzer = to_lower(FulltextAnalyzer);
+        if (analyzer == "standard") {
+            analyzers = TAnalyzers::Standard();
+        } else if (analyzer == "snowball") {
+            if (!FulltextLanguage) {
+                throw TMisuseException() << "--language is required for snowball analyzer";
+            }
+            analyzers = TAnalyzers::Snowball(FulltextLanguage);
+        } else if (analyzer == "superlemmer") {
+            if (!FulltextLanguage) {
+                throw TMisuseException() << "--language is required for superlemmer analyzer";
+            }
+            analyzers = TAnalyzers::SuperLemmer(FulltextLanguage);
+        } else if (analyzer == "keyword") {
+            analyzers = TAnalyzers::Keyword();
+        } else {
+            throw TMisuseException() << "Unknown analyzer: " << FulltextAnalyzer
+                << ". Allowed analyzers: standard, snowball, superlemmer, keyword";
+        }
+        analyzersSpecified = true;
+    }
+
+    if (FulltextTokenizer) {
+        const TString tokenizer = to_lower(FulltextTokenizer);
+        if (tokenizer == "whitespace") {
+            analyzers.Tokenizer = ETokenizer::Whitespace;
+        } else if (tokenizer == "standard") {
+            analyzers.Tokenizer = ETokenizer::Standard;
+        } else if (tokenizer == "alphanumeric") {
+            analyzers.Tokenizer = ETokenizer::Alphanumeric;
+        } else if (tokenizer == "keyword") {
+            analyzers.Tokenizer = ETokenizer::Keyword;
+        } else {
+            throw TMisuseException() << "Unknown tokenizer: " << FulltextTokenizer
+                << ". Allowed tokenizers: standard, whitespace, alphanumeric, keyword";
+        }
+        analyzersSpecified = true;
+    }
+
+    if (!analyzersSpecified) {
+        throw TMisuseException() << "Either --analyzer or --tokenizer must be specified for fulltext index";
+    }
+
+    if (FulltextLanguage) {
+        analyzers.Language = FulltextLanguage;
+    }
+    if (FulltextUseFilterLowercase) {
+        analyzers.UseFilterLowercase = *FulltextUseFilterLowercase;
+    }
+    if (FulltextUseFilterStopwords) {
+        analyzers.UseFilterStopwords = *FulltextUseFilterStopwords;
+    }
+    if (FulltextUseFilterNgram) {
+        analyzers.UseFilterNgram = *FulltextUseFilterNgram;
+    }
+    if (FulltextUseFilterEdgeNgram) {
+        analyzers.UseFilterEdgeNgram = *FulltextUseFilterEdgeNgram;
+    }
+    if (FulltextFilterNgramMinLength) {
+        analyzers.FilterNgramMinLength = *FulltextFilterNgramMinLength;
+    }
+    if (FulltextFilterNgramMaxLength) {
+        analyzers.FilterNgramMaxLength = *FulltextFilterNgramMaxLength;
+    }
+    if (FulltextUseFilterLength) {
+        analyzers.UseFilterLength = *FulltextUseFilterLength;
+    }
+    if (FulltextFilterLengthMin) {
+        analyzers.FilterLengthMin = *FulltextFilterLengthMin;
+    }
+    if (FulltextFilterLengthMax) {
+        analyzers.FilterLengthMax = *FulltextFilterLengthMax;
+    }
+    if (FulltextUseFilterSnowball) {
+        analyzers.UseFilterSnowball = *FulltextUseFilterSnowball;
+    }
+    if (FulltextUseFilterSuperLemmer) {
+        analyzers.UseFilterSuperLemmer = *FulltextUseFilterSuperLemmer;
+    }
+
+    TSettings settings;
+    TSettings::TColumnAnalyzers column;
+    column.Column = columns.back();
+    column.Analyzers = std::move(analyzers);
+    settings.Columns.push_back(std::move(column));
+    return settings;
+}
+
+NTable::TIndexDescription TCommandIndexAddGlobal::BuildIndexDescription(
+    const std::vector<std::string>& columns,
+    const std::vector<std::string>& dataColumns,
+    const NTable::TGlobalIndexSettings& partitioning
+) const {
+    if (IndexType == NTable::EIndexType::GlobalFulltextPlain) {
+        return NTable::TIndexDescription::CreateFulltextPlainIndex(
+            IndexName, columns, BuildFulltextSettings(columns), dataColumns, partitioning);
+    }
+    if (IndexType == NTable::EIndexType::GlobalFulltextRelevance) {
+        return NTable::TIndexDescription::CreateFulltextRelevanceIndex(
+            IndexName, columns, BuildFulltextSettings(columns), dataColumns, partitioning);
+    }
+    return NTable::TIndexDescription(IndexName, IndexType, columns, dataColumns, {partitioning});
 }
 
 TCommandIndexAddGlobalSync::TCommandIndexAddGlobalSync()
@@ -1352,6 +1509,14 @@ TCommandIndexAddGlobalJson::TCommandIndexAddGlobalJson()
 
 TCommandIndexAddGlobalUnique::TCommandIndexAddGlobalUnique()
     : TCommandIndexAddGlobal(NTable::EIndexType::GlobalUnique, "global-unique", {}, "Add global unique index. The command returns operation")
+{}
+
+TCommandIndexAddGlobalFulltextPlain::TCommandIndexAddGlobalFulltextPlain()
+    : TCommandIndexAddGlobal(NTable::EIndexType::GlobalFulltextPlain, "global-fulltext-plain", {"fulltext-plain"}, "Add global fulltext plain index. The command returns operation")
+{}
+
+TCommandIndexAddGlobalFulltextRelevance::TCommandIndexAddGlobalFulltextRelevance()
+    : TCommandIndexAddGlobal(NTable::EIndexType::GlobalFulltextRelevance, "global-fulltext-relevance", {"fulltext-relevance"}, "Add global fulltext relevance index. The command returns operation")
 {}
 
 TCommandIndexDrop::TCommandIndexDrop()

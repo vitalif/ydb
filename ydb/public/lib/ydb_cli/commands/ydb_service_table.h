@@ -189,7 +189,28 @@ protected:
     TString IndexName;
     TString Columns;
     TString DataColumns;
+    TString FulltextAnalyzer;
+    TString FulltextTokenizer;
+    TString FulltextLanguage;
+    std::optional<bool> FulltextUseFilterLowercase;
+    std::optional<bool> FulltextUseFilterStopwords;
+    std::optional<bool> FulltextUseFilterNgram;
+    std::optional<bool> FulltextUseFilterEdgeNgram;
+    std::optional<int32_t> FulltextFilterNgramMinLength;
+    std::optional<int32_t> FulltextFilterNgramMaxLength;
+    std::optional<bool> FulltextUseFilterLength;
+    std::optional<int32_t> FulltextFilterLengthMin;
+    std::optional<int32_t> FulltextFilterLengthMax;
+    std::optional<bool> FulltextUseFilterSnowball;
+    std::optional<bool> FulltextUseFilterSuperLemmer;
 private:
+    bool IsFulltextIndex() const;
+    NTable::TFulltextIndexSettings BuildFulltextSettings(const std::vector<std::string>& columns) const;
+    NTable::TIndexDescription BuildIndexDescription(
+        const std::vector<std::string>& columns,
+        const std::vector<std::string>& dataColumns,
+        const NTable::TGlobalIndexSettings& partitioning
+    ) const;
     const NTable::EIndexType IndexType;
 };
 
@@ -211,6 +232,16 @@ public:
 class TCommandIndexAddGlobalUnique : public TCommandIndexAddGlobal {
 public:
     TCommandIndexAddGlobalUnique();
+};
+
+class TCommandIndexAddGlobalFulltextPlain : public TCommandIndexAddGlobal {
+public:
+    TCommandIndexAddGlobalFulltextPlain();
+};
+
+class TCommandIndexAddGlobalFulltextRelevance : public TCommandIndexAddGlobal {
+public:
+    TCommandIndexAddGlobalFulltextRelevance();
 };
 
 class TCommandIndexDrop : public TYdbCommand, public TCommandWithPath {
