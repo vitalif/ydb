@@ -203,6 +203,8 @@ protected:
     std::optional<int32_t> FulltextFilterLengthMax;
     std::optional<bool> FulltextUseFilterSnowball;
     std::optional<bool> FulltextUseFilterSuperLemmer;
+    ui64 UniformPartitions = 0;
+    TString PartitionKeys;
 private:
     bool IsFulltextIndex() const;
     NTable::TFulltextIndexSettings BuildFulltextSettings(const std::vector<std::string>& columns) const;

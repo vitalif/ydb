@@ -1204,6 +1204,41 @@ namespace {
         typebuilder.EndTuple();
         return typebuilder.Build();
     }
+
+    TType GetIndexSplitPointTypeFromJson(const NJson::TJsonValue& jsonValue, const TString& optionName,
+            const std::vector<std::string>& keyColumns, const NTable::TTableDescription& tableDescription) {
+        if (!jsonValue.IsArray()) {
+            throw TMisuseException() << "json value in \"--" << optionName
+                << "\" option should contain array of elements representing tuple with key prefix";
+        }
+        if (jsonValue.GetArray().size() > keyColumns.size()) {
+            throw TMisuseException() << "json value in \"--" << optionName << "\" option contains more elements ("
+                << jsonValue.GetArray().size() << ") than columns in index key (" << keyColumns.size() << ")";
+        }
+        TTypeBuilder typeBuilder;
+        typeBuilder.BeginTuple();
+        for (size_t i = 0; i < jsonValue.GetArray().size(); ++i) {
+            const NTable::TTableColumn* column = nullptr;
+            for (const auto& candidate : tableDescription.GetTableColumns()) {
+                if (candidate.Name == keyColumns[i]) {
+                    column = &candidate;
+                    break;
+                }
+            }
+            if (!column) {
+                throw TMisuseException() << "Column \"" << keyColumns[i] << "\" not found in table description";
+            }
+            TType columnType = column->Type;
+            if (TTypeParser(columnType).GetKind() != TTypeParser::ETypeKind::Optional) {
+                TTypeBuilder optionalBuilder;
+                optionalBuilder.Optional(columnType);
+                columnType = optionalBuilder.Build();
+            }
+            typeBuilder.AddElement(columnType);
+        }
+        typeBuilder.EndTuple();
+        return typeBuilder.Build();
+    }
 } // anonymous namespace
 
 int TCommandReadTable::Run(TConfig& config) {
@@ -1300,6 +1335,17 @@ void TCommandIndexAddGlobal::Config(TConfig& config) {
 
     config.Opts->AddLongOption("index-name", "Name of index to add.")
         .RequiredArgument("NAME").StoreResult(&IndexName);
+    config.Opts->AddLongOption("uniform-partitions", "Uniform partitions for the index.")
+        .RequiredArgument("Uint64").StoreResult(&UniformPartitions);
+    config.Opts->AddLongOption("partition-keys",
+            "Partition keys (split points) as a JSON array of key-prefix tuples "
+            "with types inferred from the index key schema.\n"
+            "  Examples:\n"
+            "    single split point:          --partition-keys '[1000]'\n"
+            "    multiple split points:       --partition-keys '[[1000],[2000]]'\n"
+            "    composite key split points:  --partition-keys '[[1000,\"abc\"],[2000,\"def\"]]'\n"
+            "  Split points must be specified in ascending key order.")
+        .RequiredArgument("JSON").StoreResult(&PartitionKeys);
     config.Opts->AddLongOption("columns", "Ordered comma separated list of columns to build index for")
         .RequiredArgument("CSV").StoreResult(&Columns);
     config.Opts->AddLongOption("cover", "Ordered comma separated list of cover columns. (Data for those columns will be duplicated to index)")
@@ -1354,16 +1400,84 @@ void TCommandIndexAddGlobal::ExtractParams(TConfig& config) {
 int TCommandIndexAddGlobal::Run(TConfig& config) {
     auto driver = CreateDriver(config);
     NTable::TTableClient client(driver);
+    auto session = client.GetSession().GetValueSync();
+    NStatusHelpers::ThrowOnErrorOrPrintIssues(session);
+
     auto columns = StringSplitter(Columns).Split(',').ToList<std::string>();
     std::vector<std::string> dataColumns;
     if (DataColumns) {
         dataColumns = StringSplitter(DataColumns).Split(',').ToList<std::string>();
     }
 
+    std::optional<NTable::TExplicitPartitions> explicitPartitions;
+    size_t partitionKeysCount = 0;
+    if (PartitionKeys) {
+        const bool isSecondaryGlobalIndex = IndexType == NTable::EIndexType::GlobalSync
+            || IndexType == NTable::EIndexType::GlobalAsync
+            || IndexType == NTable::EIndexType::GlobalUnique;
+        if (!isSecondaryGlobalIndex) {
+            throw TMisuseException() << "Partition keys are supported only for global-sync, global-async and global-unique indexes";
+        }
+        auto tableResult = session.GetSession().DescribeTable(Path).GetValueSync();
+        NStatusHelpers::ThrowOnErrorOrPrintIssues(tableResult);
+        const auto& tableDescription = tableResult.GetTableDescription();
+
+        std::vector<std::string> keyColumns = columns;
+        for (const auto& pkColumn : tableDescription.GetPrimaryKeyColumns()) {
+            if (std::find(keyColumns.begin(), keyColumns.end(), pkColumn) == keyColumns.end()) {
+                keyColumns.push_back(pkColumn);
+            }
+        }
+        if (keyColumns.empty()) {
+            throw TMisuseException() << "Can't infer index key columns: --columns is empty";
+        }
+
+        NJson::TJsonValue root;
+        if (!ReadJsonTree(PartitionKeys, &root)) {
+            throw TMisuseException() << "Can't parse string \"" << PartitionKeys << "\" (--partition-keys option) as json";
+        }
+        if (!root.IsArray() || root.GetArray().empty()) {
+            throw TMisuseException() << "json value in \"--partition-keys\" option should be a non-empty array";
+        }
+        std::vector<const NJson::TJsonValue*> points;
+        bool allArrays = true;
+        for (const auto& element : root.GetArray()) {
+            if (!element.IsArray()) {
+                allArrays = false;
+                break;
+            }
+        }
+        if (allArrays) {
+            for (const auto& element : root.GetArray()) {
+                points.push_back(&element);
+            }
+        } else {
+            points.push_back(&root);
+        }
+
+        NTable::TExplicitPartitions partitions;
+        for (const auto* point : points) {
+            TType type = GetIndexSplitPointTypeFromJson(*point, "partition-keys", keyColumns, tableDescription);
+            partitions.AppendSplitPoints(JsonToYdbValue(*point, type, EBinaryStringEncoding::Unicode));
+        }
+        partitionKeysCount = points.size();
+        explicitPartitions = std::move(partitions);
+    }
+
+    NTable::TGlobalIndexSettings partitioning;
+    if (UniformPartitions || PartitionKeys) {
+        Ydb::Table::PartitioningSettings proto;
+        proto.set_partitioning_by_size(Ydb::FeatureFlag::ENABLED);
+        proto.set_min_partitions_count(UniformPartitions ? UniformPartitions : (partitionKeysCount + 1));
+        partitioning.PartitioningSettings = NTable::TPartitioningSettings(proto);
+    }
+    if (UniformPartitions) {
+        partitioning.Partitions = UniformPartitions;
+    } else if (explicitPartitions) {
+        partitioning.Partitions = std::move(*explicitPartitions);
+    }
     auto settings = NTable::TAlterTableSettings()
-        .AppendAddIndexes({BuildIndexDescription(columns, dataColumns, {})});
-    auto session = client.GetSession().GetValueSync();
-    NStatusHelpers::ThrowOnErrorOrPrintIssues(session);
+        .AppendAddIndexes({indexDescription});
     auto opResult = session.GetSession().AlterTableLong(Path, settings).GetValueSync();
     ThrowOnError(opResult);
     PrintOperation(opResult, OutputFormat);
