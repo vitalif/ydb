@@ -1335,6 +1335,8 @@ void TCommandIndexAddGlobal::Config(TConfig& config) {
 
     config.Opts->AddLongOption("index-name", "Name of index to add.")
         .RequiredArgument("NAME").StoreResult(&IndexName);
+    config.Opts->AddLongOption("parallel", "Maximum level of parallelism for index build operation.")
+        .RequiredArgument("NUM").StoreResult(&Parallel);
     config.Opts->AddLongOption("uniform-partitions", "Uniform partitions for the index.")
         .RequiredArgument("Uint64").StoreResult(&UniformPartitions);
     config.Opts->AddLongOption("partition-keys",
@@ -1475,6 +1477,10 @@ int TCommandIndexAddGlobal::Run(TConfig& config) {
         partitioning.Partitions = UniformPartitions;
     } else if (explicitPartitions) {
         partitioning.Partitions = std::move(*explicitPartitions);
+    }
+    auto indexDescription = BuildIndexDescription(columns, dataColumns, partitioning);
+    if (Parallel) {
+        indexDescription.SetParallel(Parallel);
     }
     auto settings = NTable::TAlterTableSettings()
         .AppendAddIndexes({indexDescription});

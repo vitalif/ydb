@@ -203,6 +203,7 @@ protected:
     std::optional<int32_t> FulltextFilterLengthMax;
     std::optional<bool> FulltextUseFilterSnowball;
     std::optional<bool> FulltextUseFilterSuperLemmer;
+    ui32 Parallel = 0;
     ui64 UniformPartitions = 0;
     TString PartitionKeys;
 private:
