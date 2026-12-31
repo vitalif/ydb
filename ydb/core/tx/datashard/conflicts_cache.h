@@ -53,12 +53,12 @@ public:
     void RemoveAllUncommittedWrites(NTable::TDatabase& db);
 
     bool RegisterDistributedWrite(ui64 txId, const TOwnedCellVec& key, NTable::TDatabase& db);
-    void UnregisterDistributedWrites(ui64 txId);
+    void UnregisterDistributedWrites(ui64 txId, NTable::TDatabase& db);
 
     const absl::flat_hash_set<ui64>* FindUncommittedWrites(TConstArrayRef<TCell> key);
 
 private:
-    void DropWriteKey(TWriteKey* k);
+    std::unique_ptr<TWriteKey> DropWriteKey(TWriteKey* k);
 
 private:
     struct TRollbackOpAddUncommittedWrite {
@@ -76,10 +76,17 @@ private:
         std::unique_ptr<TUncommittedWrite> Data;
     };
 
+    struct TRollbackOpUnregisterDistributedWrites {
+        ui64 TxId;
+        std::unique_ptr<TDistributedWrite> Data;
+        absl::flat_hash_map<TWriteKey*, std::unique_ptr<TWriteKey>> DroppedKeys;
+    };
+
     using TRollbackOp = std::variant<
         TRollbackOpAddUncommittedWrite,
         TRollbackOpRemoveUncommittedWrite,
-        TRollbackOpRestoreUncommittedWrite>;
+        TRollbackOpRestoreUncommittedWrite,
+        TRollbackOpUnregisterDistributedWrites>;
 
     void AddRollbackOp(TRollbackOp&& op, NTable::TDatabase& db);
     void OnRollbackChanges();
@@ -92,7 +99,6 @@ private:
     TDistributedWrites DistributedWrites;
     NTable::ITransactionObserverPtr TxObserver;
     std::vector<TRollbackOp> RollbackOps;
-    bool RollbackAllowed = true;
 };
 
 class TConflictsCache {
@@ -134,7 +140,7 @@ public:
     }
 
     void RegisterDistributedWrites(ui64 txId, TPendingWrites&& writes, NTable::TDatabase& db);
-    void UnregisterDistributedWrites(ui64 txId);
+    void UnregisterDistributedWrites(ui64 txId, NTable::TDatabase& db);
 
 private:
     TDataShard* const Self;
